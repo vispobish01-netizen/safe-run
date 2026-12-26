@@ -221,14 +221,8 @@ pub(crate) fn resolve_theme(requested: &str) -> Theme {
 pub(crate) fn next_theme_name(current: &str) -> &'static str {
     let idx = BUILTIN_THEMES
         .iter()
-        .position(|&name| {
-            name.eq_ignore_ascii_case(current)
-                || (name == "auto"
-                    && (current.starts_with("omarchy")
-                        || current == "custom"
-                        || current == "pywal"))
-        })
-        .map_or(0, |i| (i + 1) % BUILTIN_THEMES.len());
+        .position(|&name| name.eq_ignore_ascii_case(current))
+        .map_or(1, |i| (i + 1) % BUILTIN_THEMES.len());
     BUILTIN_THEMES[idx]
 }
 
@@ -260,7 +254,7 @@ fn load_omarchy_theme() -> Option<Theme> {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .map_or_else(|| "omarchy".to_string(), |n| format!("omarchy:{n}"));
+            .unwrap_or_else(|| "system".to_string());
         if let Some(theme) = parse_key_value_palette(&raw, &label) {
             return Some(theme);
         }

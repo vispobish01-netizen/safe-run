@@ -178,14 +178,13 @@ fn render_header(frame: &mut Frame, area: Rect, app: &AppState) {
         app.changes.len()
     };
     let title = format!(
-        " {} · {} ({}/{} sel · {}) ",
+        " {} · {} ({}/{} sel) ",
         app.target_dir
             .file_name()
             .map_or_else(|| ".".into(), |n| sanitize_inline(&n.to_string_lossy())),
-        truncate(&sanitize_inline(&clean_cmd), 36),
+        truncate(&sanitize_inline(&clean_cmd), 44),
         sel_total,
         active_total,
-        app.theme.label
     );
 
     let header = Paragraph::new(Line::from(spans)).block(
