@@ -1,0 +1,221 @@
+//! `safe-run` library crate: rootless Linux OverlayFS + Landlock sandbox cockpit,
+//! behavioral diff engine, atomic apply, and undo history.
+
+pub mod apply;
+pub mod cli;
+pub mod diff;
+pub mod error;
+pub mod history;
+pub mod sandbox;
+pub mod ui;
+
+use apply::{ApplyDecision, apply_changes, prompt_decision};
+use clap::Parser;
+use cli::Cli;
+use diff::render::{print_summary, print_unified_diff};
+use diff::{ChangeSet, compute_changeset};
+use error::{Result, SafeRunError};
+use owo_colors::OwoColorize;
+use sandbox::overlay::OverlaySession;
+use sandbox::{SandboxConfig, SandboxSession};
+use std::io::{self, IsTerminal};
+use std::path::Path;
+use ui::{RunMeta, TuiOutcome};
+
+/// Runs the `safe-run` CLI/TUI application and returns the process exit code.
+pub fn run() -> Result<i32> {
+    let cli = Cli::parse();
+
+    let target_dir = cli
+        .dir
+        .canonicalize()
+        .map_err(|_| SafeRunError::InvalidTargetDir(cli.dir.clone()))?;
+
+    if !target_dir.is_dir() {
+        return Err(SafeRunError::InvalidTargetDir(target_dir));
+    }
+
+    // Handle built-in `safe-run undo` and `safe-run history` commands when no
+    // execution-only flags were specified.
+    let no_exec_flags = !cli.no_net && !cli.dry_run && !cli.yes && !cli.strict;
+    if no_exec_flags && cli.command.len() == 1 {
+        match cli.command[0].as_str() {
+            "undo" => return run_undo(&target_dir),
+            "history" => return run_history(&target_dir),
+            _ => {}
+        }
+    }
+
+    let mut extra_rw_paths = Vec::with_capacity(cli.allow_write.len());
+    for raw_path in &cli.allow_write {
+        let canonical = raw_path
+            .canonicalize()
+            .map_err(|_| SafeRunError::InvalidWritePath(raw_path.clone()))?;
+        extra_rw_paths.push(canonical);
+    }
+
+    let is_tty = io::stdin().is_terminal() && io::stdout().is_terminal();
+    let use_tui = !cli.plain && !cli.yes && !cli.dry_run && is_tty;
+
+    if cli.command.is_empty() && !use_tui {
+        return Err(SafeRunError::EmptyCommand);
+    }
+
+    let config = SandboxConfig {
+        target_dir: target_dir.clone(),
+        disable_network: cli.no_net || cli.strict,
+        enable_landlock: !cli.no_landlock,
+        hide_secrets: !cli.allow_secrets || cli.strict,
+        extra_rw_paths: extra_rw_paths.clone(),
+        strict: cli.strict,
+    };
+
+    let mut session = OverlaySession::create(config.clone())?;
+
+    let (exit_code, elapsed_ms, run_count, command_line) = if cli.command.is_empty() {
+        (0, 0, 0, "interactive cockpit".to_string())
+    } else {
+        let outcome = session.exec(&cli.command)?;
+        (
+            outcome.exit_code,
+            outcome.elapsed_ms,
+            1,
+            cli.command.join(" "),
+        )
+    };
+
+    let changeset = compute_changeset(&target_dir, session.upper_dir())?;
+
+    if cli.dry_run {
+        print_summary(&changeset);
+        if !changeset.is_empty() {
+            println!("{}", "Dry-run mode: all changes discarded.".cyan());
+        }
+        return Ok(exit_code);
+    }
+
+    if cli.yes {
+        print_summary(&changeset);
+        if !changeset.is_empty() {
+            apply_with_undo_backup(&target_dir, session.upper_dir(), &changeset)?;
+        }
+        return Ok(exit_code);
+    }
+
+    if !use_tui && changeset.is_empty() {
+        print_summary(&changeset);
+        return Ok(exit_code);
+    }
+
+    if use_tui {
+        if run_count > 0 && changeset.is_empty() {
+            print_summary(&changeset);
+            return Ok(exit_code);
+        }
+
+        let meta = RunMeta {
+            command_line,
+            exit_code,
+            elapsed_ms,
+            run_count,
+            network_isolated: config.disable_network,
+            landlock_enabled: config.enable_landlock,
+            masked_secrets: session.masked_secrets().to_vec(),
+            extra_rw_paths,
+        };
+
+        match ui::run_tui(&target_dir, &mut session, meta, changeset, &cli.theme)? {
+            TuiOutcome::Apply(selected) if !selected.is_empty() => {
+                apply_with_undo_backup(&target_dir, session.upper_dir(), &selected)?;
+            }
+            TuiOutcome::Apply(_) | TuiOutcome::Rollback => {
+                println!(
+                    "{} Changes discarded (host directory untouched).",
+                    "[safe-run]".yellow().bold()
+                );
+            }
+        }
+        return Ok(exit_code);
+    }
+
+    // Plain mode or non-interactive fallback.
+    print_summary(&changeset);
+    loop {
+        match prompt_decision(&target_dir)? {
+            ApplyDecision::Apply => {
+                apply_with_undo_backup(&target_dir, session.upper_dir(), &changeset)?;
+                break;
+            }
+            ApplyDecision::Rollback => {
+                println!(
+                    "{}",
+                    "Changes discarded (host directory untouched).".yellow()
+                );
+                break;
+            }
+            ApplyDecision::ShowDiff => {
+                print_unified_diff(&target_dir, session.upper_dir(), &changeset);
+            }
+        }
+    }
+
+    Ok(exit_code)
+}
+
+fn apply_with_undo_backup(
+    target_dir: &Path,
+    upper_dir: &Path,
+    changeset: &ChangeSet,
+) -> Result<()> {
+    let history_root = history::default_history_root()?;
+    let snap = history::record_snapshot(&history_root, target_dir, changeset)?;
+    apply_changes(target_dir, upper_dir, changeset)?;
+    println!(
+        "{} Applied {} change(s) (snapshot {} saved — run `safe-run undo` to revert).",
+        "[safe-run]".green().bold(),
+        changeset.changes.len(),
+        snap.id
+    );
+    Ok(())
+}
+
+fn run_undo(target_dir: &Path) -> Result<i32> {
+    let history_root = history::default_history_root()?;
+    let restored = history::undo_latest(&history_root, target_dir)?;
+    println!(
+        "{} Reverted snapshot {} ({} entry/entries restored in {}).",
+        "[safe-run]".green().bold(),
+        restored.id,
+        restored.entry_count,
+        target_dir.display()
+    );
+    Ok(0)
+}
+
+fn run_history(target_dir: &Path) -> Result<i32> {
+    let history_root = history::default_history_root()?;
+    let snaps = history::list_snapshots(&history_root, target_dir)?;
+    if snaps.is_empty() {
+        println!(
+            "{} No undo snapshots stored for {}.",
+            "[safe-run]".dimmed(),
+            target_dir.display()
+        );
+        return Ok(0);
+    }
+    println!(
+        "{} {} snapshot(s) for {} (newest first):",
+        "[safe-run]".cyan().bold(),
+        snaps.len(),
+        target_dir.display()
+    );
+    for snap in snaps {
+        println!(
+            "  {}  ({} entries · unix:{})",
+            snap.id.bold(),
+            snap.entry_count,
+            snap.timestamp_secs
+        );
+    }
+    Ok(0)
+}

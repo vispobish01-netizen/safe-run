@@ -1,0 +1,37 @@
+[package]
+name = "safe-run"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Zero-config rootless Linux sandbox cockpit with instant behavioral diff, Risk Radar, and one-key rollback for AI agents and scripts"
+license = "MIT"
+repository = "https://github.com/vispobish01-netizen/safe-run"
+readme = "README.md"
+keywords = ["sandbox", "linux", "landlock", "overlayfs", "ai-agent"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+crossterm = "0.28"
+landlock = "0.4"
+libc = "0.2"
+nix = { version = "0.29", features = ["sched", "mount", "user", "process", "signal", "fs"] }
+owo-colors = "4.2"
+ratatui = { version = "0.29", default-features = false, features = ["crossterm"] }
+similar = "2.7"
+tempfile = "3.15"
+thiserror = "2.0"
+
+[lints.clippy]
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }
+complexity = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "warn"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
