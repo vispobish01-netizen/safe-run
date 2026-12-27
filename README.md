@@ -10,7 +10,7 @@ safe-run agy          # Zero-config AI agent sandbox (also supports claude, open
 safe-run undo         # Revert even AFTER pressing Apply!
 ```
 
-![safe-run Behavioral Diff & Risk Radar](docs/assets/cockpit-diff.png)
+![safe-run Behavioral Diff & Risk Radar](docs/assets/cockpit-diff.jpg)
 
 ![safe-run Full Project Tree & Syntax Highlighting](docs/assets/cockpit-tree.jpg)
 
