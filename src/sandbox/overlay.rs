@@ -7,15 +7,32 @@ use crate::sandbox::{
 use nix::fcntl::OFlag;
 use nix::mount::{MsFlags, mount};
 use nix::sched::{CloneFlags, unshare};
-use nix::sys::signal::{SigHandler, Signal, signal};
+use nix::sys::signal::{SigHandler, Signal, kill, signal};
 use nix::sys::wait::{WaitStatus, waitpid};
-use nix::unistd::{ForkResult, chdir, execvp, fork, getgid, getuid, pipe2, read, write};
+use nix::unistd::{
+    ForkResult, Pid, chdir, execvp, fork, getgid, getpid, getppid, getuid, pipe2, read, write,
+};
 use std::ffi::CString;
 use std::fs;
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::Instant;
+
+/// PID of the user command (PID 2 inside the sandbox PID namespace) so the
+/// PID-1 mini-init can forward `SIGTERM`/`SIGHUP` cleanly.
+static SANDBOX_MAIN_CHILD_PID: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn forward_signal_to_sandbox_child(sig: libc::c_int) {
+    let pid = SANDBOX_MAIN_CHILD_PID.load(Ordering::Relaxed);
+    if pid > 0 {
+        // SAFETY: `libc::kill` is async-signal-safe; `pid` is our direct child inside the PID ns.
+        unsafe {
+            libc::kill(pid, sig);
+        }
+    }
+}
 
 const SECRET_DIRS: &[&str] = &[
     ".ssh",
@@ -154,11 +171,13 @@ impl SandboxSession for OverlaySession {
         let (err_read_fd, err_write_fd) = pipe2(OFlag::O_CLOEXEC)
             .map_err(|e| SafeRunError::SandboxSetup(format!("pipe2 failed: {e}")))?;
 
-        let mut clone_flags = CloneFlags::CLONE_NEWUSER | CloneFlags::CLONE_NEWNS;
+        let mut clone_flags =
+            CloneFlags::CLONE_NEWUSER | CloneFlags::CLONE_NEWNS | CloneFlags::CLONE_NEWPID;
         if self.config.disable_network {
             clone_flags |= CloneFlags::CLONE_NEWNET;
         }
 
+        let parent_pid = getpid();
         let started = Instant::now();
 
         // SAFETY: `safe-run` is strictly single-threaded before calling `fork()`,
@@ -166,6 +185,17 @@ impl SandboxSession for OverlaySession {
         match unsafe { fork() } {
             Ok(ForkResult::Child) => {
                 drop(err_read_fd);
+
+                // Ensure the sandbox supervisor dies immediately if the parent `safe-run`
+                // process is abruptly killed (e.g. `SIGKILL` or terminal crash).
+                // SAFETY: `prctl(PR_SET_PDEATHSIG, SIGKILL)` takes a valid signal number.
+                unsafe {
+                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                }
+                if getppid() != parent_pid {
+                    // SAFETY: Parent already exited before `prctl` took effect; terminate immediately.
+                    unsafe { libc::_exit(126) };
+                }
 
                 let setup_result: std::result::Result<(), String> = (|| {
                     unshare(clone_flags).map_err(|e| format_unshare_error(clone_flags, e))?;
@@ -231,10 +261,6 @@ impl SandboxSession for OverlaySession {
                         format!("chdir({}) failed: {e}", self.config.target_dir.display())
                     })?;
 
-                    if self.config.enable_landlock {
-                        enforce_confinement(&self.config.target_dir, &effective_rw_paths)?;
-                    }
-
                     Ok(())
                 })();
 
@@ -244,15 +270,136 @@ impl SandboxSession for OverlaySession {
                     unsafe { libc::_exit(126) };
                 }
 
-                match execvp(&c_args[0], &c_args) {
-                    Ok(infallible) => match infallible {},
+                // Fork into the new PID namespace: this inner child becomes PID 1 (mini-init).
+                // When PID 1 exits, the Linux kernel atomically SIGKILLs EVERY remaining
+                // background process, daemon, LSP server, or MCP helper spawned in the sandbox.
+                // SAFETY: Single-threaded child process entering the unshared PID namespace.
+                match unsafe { fork() } {
+                    Ok(ForkResult::Child) => {
+                        // SAFETY: Kill entire PID namespace if the outer supervisor dies unexpectedly.
+                        unsafe {
+                            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                        }
+
+                        // Best-effort private `/proc` mount so tools reading `/proc/<pid>` see
+                        // accurate sandbox PIDs and cannot snoop host processes. Ignored if
+                        // a container host has overmounted masked paths under `/proc`.
+                        let _ = mount::<str, str, str, str>(
+                            Some("proc"),
+                            "/proc",
+                            Some("proc"),
+                            MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
+                            None,
+                        );
+
+                        // Fork PID 2 for the actual user command so standard `SIGINT`/`SIGTERM`
+                        // default signal disposition works normally (Linux PID 1 ignores unhandled
+                        // fatal signals via `SIGNAL_UNKILLABLE`).
+                        // SAFETY: Single-threaded PID-1 mini-init forking the sandboxed command.
+                        match unsafe { fork() } {
+                            Ok(ForkResult::Child) => {
+                                // SAFETY: Restore default `SIGINT`/`SIGTERM`/`SIGHUP` before `execvp`.
+                                unsafe {
+                                    let _ = signal(Signal::SIGINT, SigHandler::SigDfl);
+                                    let _ = signal(Signal::SIGTERM, SigHandler::SigDfl);
+                                    let _ = signal(Signal::SIGHUP, SigHandler::SigDfl);
+                                }
+
+                                if self.config.enable_landlock
+                                    && let Err(msg) = enforce_confinement(
+                                        &self.config.target_dir,
+                                        &effective_rw_paths,
+                                    )
+                                {
+                                    write_child_error(&err_write_fd, &msg);
+                                    // SAFETY: Immediate child exit after confinement setup failure.
+                                    unsafe { libc::_exit(126) };
+                                }
+
+                                match execvp(&c_args[0], &c_args) {
+                                    Ok(infallible) => match infallible {},
+                                    Err(e) => {
+                                        write_child_error(
+                                            &err_write_fd,
+                                            &format!("failed to exec '{}': {e}", command[0]),
+                                        );
+                                        // SAFETY: Immediate child exit after failed `execvp`.
+                                        unsafe { libc::_exit(127) };
+                                    }
+                                }
+                            }
+                            Ok(ForkResult::Parent { child: cmd_pid }) => {
+                                drop(err_write_fd);
+                                SANDBOX_MAIN_CHILD_PID.store(cmd_pid.as_raw(), Ordering::Relaxed);
+                                // SAFETY: Ignore `SIGINT` (the TTY delivers it straight to `cmd_pid`)
+                                // and forward `SIGTERM`/`SIGHUP` via an async-signal-safe handler.
+                                unsafe {
+                                    let _ = signal(Signal::SIGINT, SigHandler::SigIgn);
+                                    let _ = signal(
+                                        Signal::SIGTERM,
+                                        SigHandler::Handler(forward_signal_to_sandbox_child),
+                                    );
+                                    let _ = signal(
+                                        Signal::SIGHUP,
+                                        SigHandler::Handler(forward_signal_to_sandbox_child),
+                                    );
+                                }
+
+                                // Reap zombies and wait until `cmd_pid` exits.
+                                let exit_code = loop {
+                                    match waitpid(Pid::from_raw(-1), None) {
+                                        Ok(WaitStatus::Exited(pid, code)) if pid == cmd_pid => {
+                                            break code;
+                                        }
+                                        Ok(WaitStatus::Signaled(pid, sig, _)) if pid == cmd_pid => {
+                                            break 128 + (sig as i32);
+                                        }
+                                        Ok(_) => continue,
+                                        Err(nix::errno::Errno::EINTR) => continue,
+                                        Err(_) => break 1,
+                                    }
+                                };
+
+                                // Exiting PID 1 causes the kernel to SIGKILL all remaining
+                                // descendants in this PID namespace immediately.
+                                // SAFETY: Immediate exit of PID-1 mini-init with command's exit code.
+                                unsafe { libc::_exit(exit_code) };
+                            }
+                            Err(e) => {
+                                write_child_error(
+                                    &err_write_fd,
+                                    &format!("inner fork for command failed: {e}"),
+                                );
+                                // SAFETY: Immediate exit on failed inner fork.
+                                unsafe { libc::_exit(126) };
+                            }
+                        }
+                    }
+                    Ok(ForkResult::Parent { child: init_pid }) => {
+                        drop(err_write_fd);
+                        // SAFETY: Supervisor ignores `SIGINT` while waiting for PID-1 init.
+                        unsafe {
+                            let _ = signal(Signal::SIGINT, SigHandler::SigIgn);
+                        }
+                        let exit_code = loop {
+                            match waitpid(init_pid, None) {
+                                Ok(WaitStatus::Exited(_, code)) => break code,
+                                Ok(WaitStatus::Signaled(_, sig, _)) => break 128 + (sig as i32),
+                                Ok(_) => continue,
+                                Err(nix::errno::Errno::EINTR) => continue,
+                                Err(_) => break 1,
+                            }
+                        };
+                        // SAFETY: Supervisor exits with the exact sandbox exit code.
+                        unsafe { libc::_exit(exit_code) };
+                    }
                     Err(e) => {
                         write_child_error(
                             &err_write_fd,
-                            &format!("failed to exec '{}': {e}", command[0]),
+                            &format!("fork into PID namespace failed: {e}"),
                         );
-                        // SAFETY: Terminating the forked child after failed `execvp`.
-                        unsafe { libc::_exit(127) };
+                        // SAFETY: Immediate exit on failed PID-namespace fork.
+                        unsafe { libc::_exit(126) };
                     }
                 }
             }
@@ -279,6 +426,7 @@ impl SandboxSession for OverlaySession {
                         Ok(st) => break st,
                         Err(nix::errno::Errno::EINTR) => continue,
                         Err(e) => {
+                            let _ = kill(child, Signal::SIGKILL);
                             if let Some(prev) = prev_sigint {
                                 // SAFETY: Restoring the exact previous `SIGINT` handler saved above.
                                 let _ = unsafe { signal(Signal::SIGINT, prev) };
@@ -742,5 +890,76 @@ mod tests {
             .expect("sandbox run should succeed");
 
         assert_eq!(outcome.exit_code, 0);
+    }
+
+    #[test]
+    fn pid_namespace_kills_background_grandchildren_on_exit() {
+        let host_dir = tempfile::tempdir().unwrap();
+        let target = host_dir.path().canonicalize().unwrap();
+        let marker = format!("sr_grandchild_marker_{}", std::process::id());
+
+        let mut session = OverlaySession::create(SandboxConfig {
+            target_dir: target,
+            disable_network: true,
+            enable_landlock: true,
+            hide_secrets: false,
+            extra_rw_paths: vec![],
+            strict: false,
+        })
+        .unwrap();
+
+        // Spawn a detached background child inside the sandbox, then exit the main command.
+        let script = format!("sh -c 'sleep 30 # {marker}' >/dev/null 2>&1 & echo done");
+        let outcome = session
+            .exec(&["sh".into(), "-c".into(), script])
+            .expect("sandbox run should succeed");
+        assert_eq!(outcome.exit_code, 0);
+
+        // Give the kernel a brief slice to complete PID namespace teardown, then verify
+        // no process with our unique marker survived in `/proc`.
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let mut leaked = false;
+        if let Ok(entries) = fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                if let Ok(cmd) = fs::read(entry.path().join("cmdline"))
+                    && String::from_utf8_lossy(&cmd).contains(&marker)
+                {
+                    leaked = true;
+                }
+            }
+        }
+        assert!(
+            !leaked,
+            "PID namespace must kill all background grandchildren when main command exits"
+        );
+    }
+
+    #[test]
+    fn private_pid_ns_runs_user_command_as_pid_2_so_sigint_works() {
+        let host_dir = tempfile::tempdir().unwrap();
+        let target = host_dir.path().canonicalize().unwrap();
+
+        let mut session = OverlaySession::create(SandboxConfig {
+            target_dir: target,
+            disable_network: true,
+            enable_landlock: true,
+            hide_secrets: false,
+            extra_rw_paths: vec![],
+            strict: false,
+        })
+        .unwrap();
+
+        // User command runs as PID 2 (not PID 1), so default `SIGINT` kills it with 130.
+        let outcome = session
+            .exec(&[
+                "sh".into(),
+                "-c".into(),
+                "test $$ -ne 1 && kill -INT $$".into(),
+            ])
+            .expect("sandbox run should complete");
+        assert_eq!(
+            outcome.exit_code, 130,
+            "SIGINT must terminate sandboxed command with 128+2=130"
+        );
     }
 }

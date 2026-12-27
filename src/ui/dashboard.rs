@@ -526,9 +526,12 @@ fn render_diff_pane(frame: &mut Frame, area: Rect, app: &AppState) {
     };
 
     let inner_width = area.width.saturating_sub(3) as usize;
+    let viewport_h = area.height.saturating_sub(2) as usize;
+    let start = (app.diff_scroll as usize).min(total_lines);
+    let end = start.saturating_add(viewport_h).min(total_lines);
     let lines: Vec<Line> = match app.diff_mode {
-        DiffViewMode::Unified => render_unified_lines(app),
-        DiffViewMode::SideBySide => render_split_lines(app, inner_width),
+        DiffViewMode::Unified => render_unified_lines(app, start, end),
+        DiffViewMode::SideBySide => render_split_lines(app, inner_width, start, end),
     };
 
     let block = if active {
@@ -537,14 +540,11 @@ fn render_diff_pane(frame: &mut Frame, area: Rect, app: &AppState) {
         t.panel(title)
     };
 
-    let paragraph = Paragraph::new(lines)
-        .scroll((app.diff_scroll, 0))
-        .block(block);
+    let paragraph = Paragraph::new(lines).block(block);
 
     frame.render_widget(paragraph, area);
 
     // Render right-edge scrollbar when content exceeds viewport height.
-    let viewport_h = area.height.saturating_sub(2) as usize;
     if total_lines > viewport_h {
         let mut sb_state = ScrollbarState::new(total_lines).position(app.diff_scroll as usize);
         let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
@@ -563,11 +563,10 @@ fn render_diff_pane(frame: &mut Frame, area: Rect, app: &AppState) {
     }
 }
 
-fn render_unified_lines(app: &AppState) -> Vec<Line<'static>> {
+fn render_unified_lines(app: &AppState, start: usize, end: usize) -> Vec<Line<'static>> {
     let t = &app.theme;
     let lang = app.cached_diff.lang;
-    app.cached_diff
-        .unified
+    app.cached_diff.unified[start..end]
         .iter()
         .map(|dl| match dl {
             DiffLine::Hunk(h) => Line::from(Span::styled(
@@ -603,12 +602,16 @@ fn render_unified_lines(app: &AppState) -> Vec<Line<'static>> {
         .collect()
 }
 
-fn render_split_lines(app: &AppState, inner_width: usize) -> Vec<Line<'static>> {
+fn render_split_lines(
+    app: &AppState,
+    inner_width: usize,
+    start: usize,
+    end: usize,
+) -> Vec<Line<'static>> {
     let t = &app.theme;
     let half = inner_width.saturating_sub(3) / 2;
 
-    app.cached_diff
-        .split
+    app.cached_diff.split[start..end]
         .iter()
         .map(|row| {
             if let Some(ref h) = row.is_hunk {

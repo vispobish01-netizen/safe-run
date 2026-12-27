@@ -111,8 +111,8 @@ pub(crate) fn render_audit_modal(frame: &mut Frame, area: Rect, app: &AppState) 
         check_line(
             true,
             false,
-            "User + Mount NS",
-            "Unprivileged identity UID map (CapEff=0 after exec)",
+            "User+Mount+PID NS",
+            "Unprivileged UID map + CLONE_NEWPID (zero leaked child procs)",
         ),
         check_line(
             true,

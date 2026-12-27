@@ -18,7 +18,7 @@ use error::{Result, SafeRunError};
 use owo_colors::OwoColorize;
 use sandbox::overlay::OverlaySession;
 use sandbox::{SandboxConfig, SandboxSession};
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use ui::{RunMeta, TuiOutcome};
 
@@ -146,7 +146,8 @@ pub fn run() -> Result<i32> {
             | TuiOutcome::Rollback {
                 exit_code: last_code,
             } => {
-                println!(
+                let _ = writeln!(
+                    io::stdout(),
                     "{} Changes discarded (host directory untouched).",
                     "[safe-run]".yellow().bold()
                 );

@@ -22,28 +22,35 @@ use owo_colors::OwoColorize;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use state::AppState;
-use std::io::{self, Stdout};
+use std::io::{self, IsTerminal, Stdout};
 use std::path::Path;
 use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 static TERMINATE_REQUESTED: AtomicBool = AtomicBool::new(false);
+static RESIZE_REQUESTED: AtomicBool = AtomicBool::new(false);
 static PANIC_HOOK_INSTALLED: Once = Once::new();
 
 extern "C" fn handle_terminate_signal(_: libc::c_int) {
     TERMINATE_REQUESTED.store(true, Ordering::Relaxed);
 }
 
-/// Restores `SIGTERM`/`SIGHUP` handlers when `run_tui` exits (normally or via error).
+extern "C" fn handle_winch_signal(_: libc::c_int) {
+    RESIZE_REQUESTED.store(true, Ordering::Relaxed);
+}
+
+/// Restores `SIGTERM`/`SIGHUP`/`SIGWINCH` handlers when `run_tui` exits (normally or via error).
 struct SignalGuard {
     prev_sigterm: Option<SigHandler>,
     prev_sighup: Option<SigHandler>,
+    prev_sigwinch: Option<SigHandler>,
 }
 
 impl SignalGuard {
     fn install() -> Self {
         TERMINATE_REQUESTED.store(false, Ordering::Relaxed);
+        RESIZE_REQUESTED.store(false, Ordering::Relaxed);
         // SAFETY: `handle_terminate_signal` only executes an async-signal-safe `AtomicBool::store`.
         let prev_sigterm = unsafe {
             signal(
@@ -55,9 +62,13 @@ impl SignalGuard {
         // SAFETY: Same async-signal-safe `AtomicBool::store` handler for `SIGHUP`.
         let prev_sighup =
             unsafe { signal(Signal::SIGHUP, SigHandler::Handler(handle_terminate_signal)) }.ok();
+        // SAFETY: Same async-signal-safe `AtomicBool::store` handler for `SIGWINCH`.
+        let prev_sigwinch =
+            unsafe { signal(Signal::SIGWINCH, SigHandler::Handler(handle_winch_signal)) }.ok();
         Self {
             prev_sigterm,
             prev_sighup,
+            prev_sigwinch,
         }
     }
 }
@@ -72,12 +83,16 @@ impl Drop for SignalGuard {
             // SAFETY: Restoring exact previous `SIGHUP` handler saved during `install()`.
             let _ = unsafe { signal(Signal::SIGHUP, prev) };
         }
+        if let Some(prev) = self.prev_sigwinch {
+            // SAFETY: Restoring exact previous `SIGWINCH` handler saved during `install()`.
+            let _ = unsafe { signal(Signal::SIGWINCH, prev) };
+        }
     }
 }
 
 /// RAII guard guaranteeing terminal restoration on Drop and panic.
 struct TerminalGuard {
-    terminal: Terminal<CrosstermBackend<Stdout>>,
+    terminal: Option<Terminal<CrosstermBackend<Stdout>>>,
 }
 
 impl TerminalGuard {
@@ -98,20 +113,96 @@ impl TerminalGuard {
 
         let backend = CrosstermBackend::new(stdout);
         let terminal = Terminal::new(backend)?;
-        Ok(Self { terminal })
+        Ok(Self {
+            terminal: Some(terminal),
+        })
+    }
+
+    fn draw<F>(&mut self, f: F) -> io::Result<()>
+    where
+        F: FnOnce(&mut ratatui::Frame),
+    {
+        if let Some(ref mut term) = self.terminal {
+            term.draw(f)?;
+        }
+        Ok(())
     }
 }
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        let _ = disable_raw_mode();
-        let _ = execute!(
-            self.terminal.backend_mut(),
-            DisableMouseCapture,
-            LeaveAlternateScreen
-        );
-        let _ = self.terminal.show_cursor();
+        if let Some(mut term) = self.terminal.take() {
+            if tty_disconnected() {
+                // Avoid `ratatui::Terminal::drop` calling `eprintln!` on a hung-up PTY stderr
+                // (which panics with EIO) — the controlling terminal is already gone.
+                std::mem::forget(term);
+                return;
+            }
+            let _ = disable_raw_mode();
+            let _ = execute!(
+                term.backend_mut(),
+                DisableMouseCapture,
+                LeaveAlternateScreen
+            );
+            let _ = term.show_cursor();
+        }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TtyWait {
+    Readable,
+    TimeoutOrSignal,
+    Disconnected,
+}
+
+/// Polls `STDIN_FILENO` and `STDOUT_FILENO` directly via `libc::poll` before ever
+/// calling into `crossterm::event::poll`.
+///
+/// Why this is critical: `crossterm 0.28`'s Unix `mio` event source loops forever
+/// at 100% CPU when `read()` returns `Ok(0)` (EOF) or `Err(EIO)` after a PTY hangup
+/// (e.g. closing the terminal window without pressing `q`). Waiting on `libc::poll`
+/// first detects `POLLHUP | POLLERR | POLLNVAL` instantaneously and exits cleanly
+/// with 0% CPU.
+fn poll_tty(timeout_ms: libc::c_int) -> TtyWait {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return TtyWait::Disconnected;
+    }
+    let mut fds = [
+        libc::pollfd {
+            fd: libc::STDIN_FILENO,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: libc::STDOUT_FILENO,
+            events: 0,
+            revents: 0,
+        },
+    ];
+    // SAFETY: `fds` is a valid mutable stack array of 2 `libc::pollfd` structs.
+    let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout_ms) };
+    if rc < 0 {
+        let err = io::Error::last_os_error();
+        return if err.kind() == io::ErrorKind::Interrupted {
+            TtyWait::TimeoutOrSignal
+        } else {
+            TtyWait::Disconnected
+        };
+    }
+    let dead = libc::POLLHUP | libc::POLLERR | libc::POLLNVAL;
+    if (fds[0].revents & dead) != 0 || (fds[1].revents & dead) != 0 {
+        return TtyWait::Disconnected;
+    }
+    if (fds[0].revents & libc::POLLIN) != 0 {
+        TtyWait::Readable
+    } else {
+        TtyWait::TimeoutOrSignal
+    }
+}
+
+fn tty_disconnected() -> bool {
+    poll_tty(0) == TtyWait::Disconnected
 }
 
 /// Launches the persistent Sandbox Cockpit TUI.
@@ -129,89 +220,146 @@ pub fn run_tui<S: SandboxSession>(
 
     let mut guard = Some(TerminalGuard::enter()?);
     let mut app = AppState::new(target_dir.to_path_buf(), meta, changeset, requested_theme);
+    let mut needs_redraw = true;
 
     loop {
-        if TERMINATE_REQUESTED.load(Ordering::Relaxed) {
+        if TERMINATE_REQUESTED.load(Ordering::Relaxed) || tty_disconnected() {
             drop(guard);
             return Ok(TuiOutcome::Rollback {
                 exit_code: app.meta.exit_code,
             });
         }
 
-        app.ensure_preview_loaded(target_dir, session.upper_dir());
-        if let Some(ref mut g) = guard {
-            g.terminal.draw(|frame| dashboard::render(frame, &app))?;
+        if RESIZE_REQUESTED.swap(false, Ordering::Relaxed) {
+            needs_redraw = true;
         }
 
-        let polled = match event::poll(Duration::from_millis(120)) {
-            Ok(ready) => ready,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e.into()),
-        };
+        if needs_redraw {
+            app.ensure_preview_loaded(target_dir, session.upper_dir());
+            if let Some(ref mut g) = guard {
+                g.draw(|frame| dashboard::render(frame, &app))?;
+            }
+            needs_redraw = false;
+        }
 
-        if polled {
+        match poll_tty(200) {
+            TtyWait::Disconnected => {
+                drop(guard);
+                return Ok(TuiOutcome::Rollback {
+                    exit_code: app.meta.exit_code,
+                });
+            }
+            TtyWait::TimeoutOrSignal => continue,
+            TtyWait::Readable => {}
+        }
+
+        // Drain the ready input event (and any additional key events already parsed into
+        // crossterm's buffer) without ever blocking on a closed PTY.
+        let mut poll_budget = Duration::from_millis(15);
+        loop {
+            if TERMINATE_REQUESTED.load(Ordering::Relaxed) || tty_disconnected() {
+                drop(guard);
+                return Ok(TuiOutcome::Rollback {
+                    exit_code: app.meta.exit_code,
+                });
+            }
+
+            let ready = match event::poll(poll_budget) {
+                Ok(r) => r,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => break,
+                Err(_) => {
+                    drop(guard);
+                    return Ok(TuiOutcome::Rollback {
+                        exit_code: app.meta.exit_code,
+                    });
+                }
+            };
+            if !ready {
+                break;
+            }
+            poll_budget = Duration::ZERO;
+
             let ev = match event::read() {
                 Ok(ev) => ev,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e.into()),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => break,
+                Err(_) => {
+                    drop(guard);
+                    return Ok(TuiOutcome::Rollback {
+                        exit_code: app.meta.exit_code,
+                    });
+                }
             };
-            if let Event::Key(key) = ev
-                && key.kind == KeyEventKind::Press
-            {
-                match input::handle_key(&mut app, key, target_dir, session.upper_dir()) {
-                    InputAction::Continue => {}
-                    InputAction::Apply => {
-                        drop(guard);
-                        let exit_code = app.meta.exit_code;
-                        return Ok(TuiOutcome::Apply {
-                            changeset: app.into_selected_changeset(),
-                            exit_code,
-                        });
-                    }
-                    InputAction::Rollback => {
-                        drop(guard);
-                        return Ok(TuiOutcome::Rollback {
-                            exit_code: app.meta.exit_code,
-                        });
-                    }
-                    InputAction::RunInSandbox {
-                        argv,
-                        label,
-                        notice,
-                    } => {
-                        // Cleanly leave alternate screen so the sandboxed agent/shell gets real TTY.
-                        drop(guard.take());
-                        eprintln!(
-                            "{} running inside sandbox: {}",
-                            "[safe-run]".cyan().bold(),
-                            label
-                        );
 
-                        match session.exec(&argv) {
-                            Ok(outcome) => {
-                                let refreshed = compute_changeset(target_dir, session.upper_dir())?;
-                                app.refresh_after_exec(
-                                    refreshed,
-                                    label,
-                                    outcome.exit_code,
-                                    outcome.elapsed_ms,
-                                    outcome.profile,
-                                );
-                                if let Some(msg) = notice {
-                                    app.status_toast = Some(match app.status_toast.take() {
-                                        Some(prev) => format!("{msg} · {prev}"),
-                                        None => msg,
-                                    });
+            match ev {
+                Event::Resize(_, _) | Event::FocusGained => {
+                    needs_redraw = true;
+                }
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    needs_redraw = true;
+                    match input::handle_key(&mut app, key, target_dir, session.upper_dir()) {
+                        InputAction::Continue => {}
+                        InputAction::Apply => {
+                            drop(guard);
+                            let exit_code = app.meta.exit_code;
+                            return Ok(TuiOutcome::Apply {
+                                changeset: app.into_selected_changeset(),
+                                exit_code,
+                            });
+                        }
+                        InputAction::Rollback => {
+                            drop(guard);
+                            return Ok(TuiOutcome::Rollback {
+                                exit_code: app.meta.exit_code,
+                            });
+                        }
+                        InputAction::RunInSandbox {
+                            argv,
+                            label,
+                            notice,
+                        } => {
+                            // Cleanly leave alternate screen so the sandboxed agent/shell gets real TTY.
+                            drop(guard.take());
+                            eprintln!(
+                                "{} running inside sandbox: {}",
+                                "[safe-run]".cyan().bold(),
+                                label
+                            );
+
+                            match session.exec(&argv) {
+                                Ok(outcome) => {
+                                    let refreshed =
+                                        compute_changeset(target_dir, session.upper_dir())?;
+                                    app.refresh_after_exec(
+                                        refreshed,
+                                        label,
+                                        outcome.exit_code,
+                                        outcome.elapsed_ms,
+                                        outcome.profile,
+                                    );
+                                    if let Some(msg) = notice {
+                                        app.status_toast = Some(match app.status_toast.take() {
+                                            Some(prev) => format!("{msg} · {prev}"),
+                                            None => msg,
+                                        });
+                                    }
+                                }
+                                Err(err) => {
+                                    app.status_toast = Some(format!("Sandbox exec failed: {err}"));
                                 }
                             }
-                            Err(err) => {
-                                app.status_toast = Some(format!("Sandbox exec failed: {err}"));
-                            }
-                        }
 
-                        guard = Some(TerminalGuard::enter()?);
+                            if TERMINATE_REQUESTED.load(Ordering::Relaxed) || tty_disconnected() {
+                                return Ok(TuiOutcome::Rollback {
+                                    exit_code: app.meta.exit_code,
+                                });
+                            }
+
+                            guard = Some(TerminalGuard::enter()?);
+                            break;
+                        }
                     }
                 }
+                _ => {}
             }
         }
     }

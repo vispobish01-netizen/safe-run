@@ -475,3 +475,50 @@ fn e2e_rm_rf_directory_and_type_change_apply_then_undo_recovers_all_nested_files
         "important\n"
     );
 }
+
+#[test]
+fn e2e_pty_hangup_exits_tui_cleanly_without_cpu_spin() {
+    let proj = cache_tempdir("sr-e2e-pty-");
+    let target = proj.path().canonicalize().expect("canonical target");
+    fs::write(target.join("hello.rs"), "fn main() {}\n").unwrap();
+
+    // Spawn real `safe-run` attached to a PTY, wait for initial render, then close
+    // the PTY master (simulating closing the terminal window without pressing `q`).
+    let py = format!(
+        r#"
+import os, pty, select, subprocess, sys, time
+master, slave = pty.openpty()
+proc = subprocess.Popen(
+    [{bin:?}, "--dir", {dir:?}],
+    stdin=slave, stdout=slave, stderr=slave,
+    close_fds=True, start_new_session=True,
+)
+os.close(slave)
+t0 = time.monotonic()
+while time.monotonic() - t0 < 0.4:
+    if select.select([master], [], [], 0.05)[0]:
+        os.read(master, 65536)
+os.close(master)
+try:
+    rc = proc.wait(timeout=2.0)
+except subprocess.TimeoutExpired:
+    proc.kill()
+    proc.wait()
+    sys.exit(1)
+sys.exit(0 if rc == 0 else 2)
+"#,
+        bin = bin(),
+        dir = target.to_str().unwrap(),
+    );
+
+    let out = Command::new("python3")
+        .args(["-c", &py])
+        .output()
+        .expect("run python3 pty test");
+    assert!(
+        out.status.success(),
+        "TUI must exit cleanly on PTY hangup instead of spinning at 100% CPU (rc={:?}, stderr={})",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
