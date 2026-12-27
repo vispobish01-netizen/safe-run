@@ -1,4 +1,4 @@
-use crate::diff::FileChange;
+use crate::diff::{ChangeKind, FileChange};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -64,7 +64,7 @@ pub(crate) fn build_project_tree(
         if hide_ignored && ch.is_ignored {
             continue;
         }
-        insert_change(&mut root, &ch.rel_path, ch.is_dir, idx);
+        insert_change(&mut root, &ch.rel_path, ch.is_dir, ch.kind, idx);
     }
 
     // Mark parent directories that contain any modified descendant.
@@ -107,7 +107,7 @@ fn scan_host(target_dir: &Path, rel: &Path, node: &mut Node, visited: &mut usize
     }
 }
 
-fn insert_change(root: &mut Node, rel_path: &Path, is_dir: bool, idx: usize) {
+fn insert_change(root: &mut Node, rel_path: &Path, is_dir: bool, kind: ChangeKind, idx: usize) {
     let comps: Vec<String> = rel_path
         .components()
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
@@ -121,7 +121,14 @@ fn insert_change(root: &mut Node, rel_path: &Path, is_dir: bool, idx: usize) {
         let last = i + 1 == comps.len();
         cur = cur.children.entry(comp.clone()).or_default();
         if last {
-            cur.is_dir = cur.is_dir || is_dir;
+            if kind == ChangeKind::TypeChanged {
+                cur.is_dir = is_dir;
+                if !is_dir {
+                    cur.children.clear();
+                }
+            } else {
+                cur.is_dir = cur.is_dir || is_dir;
+            }
             cur.change_idx = Some(idx);
         } else {
             cur.is_dir = true;
@@ -207,4 +214,37 @@ fn subtree_matches(node: &Node, rel: &Path, needle: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diff::RiskLevel;
+
+    #[test]
+    fn type_changed_dir_to_file_clears_old_children_in_project_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("swap")).unwrap();
+        fs::write(dir.path().join("swap/old_child.txt"), "x").unwrap();
+
+        let changes = vec![FileChange {
+            rel_path: "swap".into(),
+            kind: ChangeKind::TypeChanged,
+            is_dir: false,
+            is_ignored: false,
+            risk: RiskLevel::High,
+            risk_reason: "type replaced",
+            lines_added: 1,
+            lines_removed: 0,
+            size_delta: 5,
+        }];
+
+        let tree = build_project_tree(dir.path(), &changes, true, &HashSet::new(), "");
+        let swap = tree.iter().find(|e| e.name == "swap").expect("swap node");
+        assert!(!swap.is_dir, "type-changed dir->file must render as file");
+        assert!(
+            !tree.iter().any(|e| e.name == "old_child.txt"),
+            "old dir children must be cleared"
+        );
+    }
 }

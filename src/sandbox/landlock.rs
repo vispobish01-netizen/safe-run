@@ -69,9 +69,16 @@ pub fn enforce_confinement(
 
     // Standard character device nodes (file-only rights; ReadDir is invalid on non-dirs).
     // Include `IoctlDev` (Landlock ABI v5+) so interactive tools like `nvim`, `claude`,
-    // and `agy` can run `TIOCGWINSZ` / `TCSETS` on `/dev/tty` and `/dev/pts/*`.
+    // `agy`, and PTY-allocating programs (`/dev/ptmx`) can run terminal ioctls.
     let dev_file_rw = AccessFs::ReadFile | AccessFs::WriteFile | AccessFs::IoctlDev;
-    for dev_file in ["/dev/null", "/dev/zero", "/dev/tty", "/dev/urandom"] {
+    for dev_file in [
+        "/dev/null",
+        "/dev/zero",
+        "/dev/full",
+        "/dev/tty",
+        "/dev/ptmx",
+        "/dev/urandom",
+    ] {
         if let Ok(fd) = PathFd::new(dev_file) {
             ruleset = ruleset
                 .add_rule(PathBeneath::new(fd, dev_file_rw))
@@ -88,9 +95,11 @@ pub fn enforce_confinement(
             .map_err(|e| format!("landlock add rule for /dev/pts failed: {e}"))?;
     }
 
-    let status = ruleset
-        .restrict_self()
-        .map_err(|e| format!("landlock restrict_self failed: {e}"))?;
+    let status = ruleset.restrict_self().map_err(|e| {
+        format!(
+            "landlock restrict_self failed: {e} (re-run with `--no-landlock` if your kernel/container blocks Landlock)"
+        )
+    })?;
 
     Ok(status.ruleset)
 }

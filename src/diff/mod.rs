@@ -3,12 +3,14 @@ pub mod render;
 use crate::error::Result;
 use similar::{ChangeTag, TextDiff};
 use std::ffi::CString;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 const MAX_STATS_BYTES: u64 = 1024 * 1024; // 1 MiB cap for line-count calculation
+const COMPARE_CHUNK_BYTES: usize = 64 * 1024; // 64 KiB streaming compare buffer
 
 /// Classification of a single filesystem mutation observed in the sandbox upperdir.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -285,12 +287,16 @@ fn compute_file_metrics(
     lower_meta: Option<&fs::Metadata>,
     upper_meta: Option<&fs::Metadata>,
 ) -> (usize, usize, i64) {
-    let old_size = lower_meta.filter(|m| m.is_file()).map_or(0, |m| m.len()) as i64;
-    let new_size = upper_meta.filter(|m| m.is_file()).map_or(0, |m| m.len()) as i64;
+    let old_size = lower_meta
+        .filter(|m| m.is_file())
+        .map_or(0, |m| i64::try_from(m.len()).unwrap_or(i64::MAX));
+    let new_size = upper_meta
+        .filter(|m| m.is_file())
+        .map_or(0, |m| i64::try_from(m.len()).unwrap_or(i64::MAX));
     let size_delta = match kind {
         ChangeKind::Added => new_size,
-        ChangeKind::Deleted => -old_size,
-        ChangeKind::Modified | ChangeKind::TypeChanged => new_size - old_size,
+        ChangeKind::Deleted => old_size.saturating_neg(),
+        ChangeKind::Modified | ChangeKind::TypeChanged => new_size.saturating_sub(old_size),
     };
 
     let read_small_text = |p: &Path, meta: Option<&fs::Metadata>| -> Option<String> {
@@ -298,8 +304,19 @@ fn compute_file_metrics(
         if !m.is_file() || m.len() > MAX_STATS_BYTES {
             return None;
         }
-        let bytes = fs::read(p).ok()?;
-        if bytes.contains(&0) {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(p)
+            .ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(usize::try_from(m.len()).unwrap_or(0));
+        file.take(MAX_STATS_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() as u64 > MAX_STATS_BYTES || bytes.contains(&0) {
             return None;
         }
         String::from_utf8(bytes).ok()
@@ -361,6 +378,9 @@ fn scan_dir(
         // 1. OverlayFS whiteout (character device 0,0) represents deletion.
         if is_whiteout(&upper_meta) {
             if let Some(ref lm) = lower_meta {
+                if lm.is_dir() {
+                    collect_all_lower_entries(target_dir, upper_dir, &rel_path, rules, out)?;
+                }
                 out.push(build_change(
                     target_dir,
                     upper_dir,
@@ -585,7 +605,110 @@ fn entries_identical(
         if lm.len() != um.len() || lm.permissions().mode() != um.permissions().mode() {
             return Ok(false);
         }
-        return Ok(fs::read(lower)? == fs::read(upper)?);
+        return files_bytes_equal_streaming(lower, upper);
     }
     Ok(false)
+}
+
+/// Compares two regular files in O(1) memory (128 KiB total) using `O_NOFOLLOW | O_NONBLOCK`
+/// so touching or copying up a multi-gigabyte file never OOM-kills `safe-run`.
+fn files_bytes_equal_streaming(lower: &Path, upper: &Path) -> Result<bool> {
+    let mut f_low = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(lower)?;
+    let mut f_up = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(upper)?;
+
+    if !f_low.metadata()?.is_file() || !f_up.metadata()?.is_file() {
+        return Ok(false);
+    }
+
+    let mut buf_low = vec![0u8; COMPARE_CHUNK_BYTES];
+    let mut buf_up = vec![0u8; COMPARE_CHUNK_BYTES];
+
+    loop {
+        let n_low = read_full_chunk(&mut f_low, &mut buf_low)?;
+        let n_up = read_full_chunk(&mut f_up, &mut buf_up)?;
+        if n_low != n_up || buf_low[..n_low] != buf_up[..n_up] {
+            return Ok(false);
+        }
+        if n_low == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+fn read_full_chunk(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+    let mut total = 0;
+    while total < buf.len() {
+        match reader.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sandbox::overlay::OverlaySession;
+    use crate::sandbox::{SandboxConfig, SandboxSession};
+
+    #[test]
+    fn whiteout_directory_reports_nested_deleted_children() {
+        let host = tempfile::tempdir().unwrap();
+        let target = host.path().canonicalize().unwrap();
+        fs::create_dir_all(target.join("tree/sub")).unwrap();
+        fs::write(target.join("tree/top.txt"), "one\n").unwrap();
+        fs::write(target.join("tree/sub/deep.txt"), "two\n").unwrap();
+
+        let mut session = OverlaySession::create(SandboxConfig {
+            target_dir: target.clone(),
+            disable_network: true,
+            enable_landlock: false,
+            hide_secrets: false,
+            extra_rw_paths: vec![],
+            strict: false,
+        })
+        .unwrap();
+        let outcome = session
+            .exec(&["sh".into(), "-c".into(), "rm -rf tree".into()])
+            .unwrap();
+        assert_eq!(outcome.exit_code, 0);
+
+        let cs = compute_changeset(&target, session.upper_dir()).unwrap();
+        let paths: Vec<&Path> = cs.changes.iter().map(|c| c.rel_path.as_path()).collect();
+        assert!(paths.contains(&Path::new("tree")));
+        assert!(paths.contains(&Path::new("tree/top.txt")));
+        assert!(paths.contains(&Path::new("tree/sub")));
+        assert!(paths.contains(&Path::new("tree/sub/deep.txt")));
+        assert!(cs.changes.iter().all(|c| c.kind == ChangeKind::Deleted));
+    }
+
+    #[test]
+    fn streaming_compare_handles_multi_chunk_identical_and_differing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.bin");
+        let b = dir.path().join("b.bin");
+        let mut data = vec![0x42u8; COMPARE_CHUNK_BYTES * 3 + 123];
+        fs::write(&a, &data).unwrap();
+        fs::write(&b, &data).unwrap();
+
+        let ma = fs::symlink_metadata(&a).unwrap();
+        let mb = fs::symlink_metadata(&b).unwrap();
+        assert!(entries_identical(&a, &ma, &b, &mb).unwrap());
+
+        // Flip a single byte near the end of the 3rd chunk.
+        let last = data.len() - 1;
+        data[last] ^= 0xFF;
+        fs::write(&b, &data).unwrap();
+        let mb2 = fs::symlink_metadata(&b).unwrap();
+        assert!(!entries_identical(&a, &ma, &b, &mb2).unwrap());
+    }
 }

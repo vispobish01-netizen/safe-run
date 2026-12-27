@@ -24,13 +24,55 @@ use ratatui::backend::CrosstermBackend;
 use state::AppState;
 use std::io::{self, Stdout};
 use std::path::Path;
+use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 static TERMINATE_REQUESTED: AtomicBool = AtomicBool::new(false);
+static PANIC_HOOK_INSTALLED: Once = Once::new();
 
 extern "C" fn handle_terminate_signal(_: libc::c_int) {
     TERMINATE_REQUESTED.store(true, Ordering::Relaxed);
+}
+
+/// Restores `SIGTERM`/`SIGHUP` handlers when `run_tui` exits (normally or via error).
+struct SignalGuard {
+    prev_sigterm: Option<SigHandler>,
+    prev_sighup: Option<SigHandler>,
+}
+
+impl SignalGuard {
+    fn install() -> Self {
+        TERMINATE_REQUESTED.store(false, Ordering::Relaxed);
+        // SAFETY: `handle_terminate_signal` only executes an async-signal-safe `AtomicBool::store`.
+        let prev_sigterm = unsafe {
+            signal(
+                Signal::SIGTERM,
+                SigHandler::Handler(handle_terminate_signal),
+            )
+        }
+        .ok();
+        // SAFETY: Same async-signal-safe `AtomicBool::store` handler for `SIGHUP`.
+        let prev_sighup =
+            unsafe { signal(Signal::SIGHUP, SigHandler::Handler(handle_terminate_signal)) }.ok();
+        Self {
+            prev_sigterm,
+            prev_sighup,
+        }
+    }
+}
+
+impl Drop for SignalGuard {
+    fn drop(&mut self) {
+        if let Some(prev) = self.prev_sigterm {
+            // SAFETY: Restoring exact previous `SIGTERM` handler saved during `install()`.
+            let _ = unsafe { signal(Signal::SIGTERM, prev) };
+        }
+        if let Some(prev) = self.prev_sighup {
+            // SAFETY: Restoring exact previous `SIGHUP` handler saved during `install()`.
+            let _ = unsafe { signal(Signal::SIGHUP, prev) };
+        }
+    }
 }
 
 /// RAII guard guaranteeing terminal restoration on Drop and panic.
@@ -44,12 +86,15 @@ impl TerminalGuard {
         let mut stdout = io::stdout();
         execute!(stdout, EnterAlternateScreen)?;
 
-        let prev_hook = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            let _ = disable_raw_mode();
-            let _ = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
-            prev_hook(info);
-        }));
+        // Install panic cleanup hook exactly once (avoid stacking hooks across `!`/`$`/`e` turns).
+        PANIC_HOOK_INSTALLED.call_once(|| {
+            let prev_hook = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                let _ = disable_raw_mode();
+                let _ = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
+                prev_hook(info);
+            }));
+        });
 
         let backend = CrosstermBackend::new(stdout);
         let terminal = Terminal::new(backend)?;
@@ -80,16 +125,7 @@ pub fn run_tui<S: SandboxSession>(
     changeset: ChangeSet,
     requested_theme: &str,
 ) -> Result<TuiOutcome> {
-    TERMINATE_REQUESTED.store(false, Ordering::Relaxed);
-    // SAFETY: `handle_terminate_signal` only executes an async-signal-safe `AtomicBool::store`.
-    let _ = unsafe {
-        signal(
-            Signal::SIGTERM,
-            SigHandler::Handler(handle_terminate_signal),
-        )
-    };
-    // SAFETY: Same async-signal-safe `AtomicBool::store` handler for `SIGHUP`.
-    let _ = unsafe { signal(Signal::SIGHUP, SigHandler::Handler(handle_terminate_signal)) };
+    let _signal_guard = SignalGuard::install();
 
     let mut guard = Some(TerminalGuard::enter()?);
     let mut app = AppState::new(target_dir.to_path_buf(), meta, changeset, requested_theme);
@@ -97,7 +133,9 @@ pub fn run_tui<S: SandboxSession>(
     loop {
         if TERMINATE_REQUESTED.load(Ordering::Relaxed) {
             drop(guard);
-            return Ok(TuiOutcome::Rollback);
+            return Ok(TuiOutcome::Rollback {
+                exit_code: app.meta.exit_code,
+            });
         }
 
         app.ensure_preview_loaded(target_dir, session.upper_dir());
@@ -105,46 +143,74 @@ pub fn run_tui<S: SandboxSession>(
             g.terminal.draw(|frame| dashboard::render(frame, &app))?;
         }
 
-        if event::poll(Duration::from_millis(120))?
-            && let Event::Key(key) = event::read()?
-            && key.kind == KeyEventKind::Press
-        {
-            match input::handle_key(&mut app, key, target_dir, session.upper_dir()) {
-                InputAction::Continue => {}
-                InputAction::Apply => {
-                    drop(guard);
-                    return Ok(TuiOutcome::Apply(app.into_selected_changeset()));
-                }
-                InputAction::Rollback => {
-                    drop(guard);
-                    return Ok(TuiOutcome::Rollback);
-                }
-                InputAction::RunInSandbox { argv, label } => {
-                    // Cleanly leave alternate screen so the sandboxed agent/shell gets real TTY.
-                    drop(guard.take());
-                    eprintln!(
-                        "{} running inside sandbox: {}",
-                        "[safe-run]".cyan().bold(),
-                        label
-                    );
+        let polled = match event::poll(Duration::from_millis(120)) {
+            Ok(ready) => ready,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
 
-                    match session.exec(&argv) {
-                        Ok(outcome) => {
-                            let refreshed = compute_changeset(target_dir, session.upper_dir())?;
-                            app.refresh_after_exec(
-                                refreshed,
-                                label,
-                                outcome.exit_code,
-                                outcome.elapsed_ms,
-                                outcome.profile,
-                            );
-                        }
-                        Err(err) => {
-                            app.status_toast = Some(format!("Sandbox exec failed: {err}"));
-                        }
+        if polled {
+            let ev = match event::read() {
+                Ok(ev) => ev,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if let Event::Key(key) = ev
+                && key.kind == KeyEventKind::Press
+            {
+                match input::handle_key(&mut app, key, target_dir, session.upper_dir()) {
+                    InputAction::Continue => {}
+                    InputAction::Apply => {
+                        drop(guard);
+                        let exit_code = app.meta.exit_code;
+                        return Ok(TuiOutcome::Apply {
+                            changeset: app.into_selected_changeset(),
+                            exit_code,
+                        });
                     }
+                    InputAction::Rollback => {
+                        drop(guard);
+                        return Ok(TuiOutcome::Rollback {
+                            exit_code: app.meta.exit_code,
+                        });
+                    }
+                    InputAction::RunInSandbox {
+                        argv,
+                        label,
+                        notice,
+                    } => {
+                        // Cleanly leave alternate screen so the sandboxed agent/shell gets real TTY.
+                        drop(guard.take());
+                        eprintln!(
+                            "{} running inside sandbox: {}",
+                            "[safe-run]".cyan().bold(),
+                            label
+                        );
 
-                    guard = Some(TerminalGuard::enter()?);
+                        match session.exec(&argv) {
+                            Ok(outcome) => {
+                                let refreshed = compute_changeset(target_dir, session.upper_dir())?;
+                                app.refresh_after_exec(
+                                    refreshed,
+                                    label,
+                                    outcome.exit_code,
+                                    outcome.elapsed_ms,
+                                    outcome.profile,
+                                );
+                                if let Some(msg) = notice {
+                                    app.status_toast = Some(match app.status_toast.take() {
+                                        Some(prev) => format!("{msg} · {prev}"),
+                                        None => msg,
+                                    });
+                                }
+                            }
+                            Err(err) => {
+                                app.status_toast = Some(format!("Sandbox exec failed: {err}"));
+                            }
+                        }
+
+                        guard = Some(TerminalGuard::enter()?);
+                    }
                 }
             }
         }
@@ -293,5 +359,167 @@ mod tests {
             input::handle_key(&mut app, key(KeyCode::Char('y')), dummy, dummy),
             InputAction::Apply
         );
+    }
+
+    #[test]
+    fn diff_scroll_clamps_within_bounds_and_switches_view_safely() {
+        let mut app = sample_state();
+        let dummy = Path::new("/tmp");
+        app.cached_diff.unified = vec![
+            state::DiffLine::Hunk("@@ -1,2 +1,2 @@".into()),
+            state::DiffLine::Removed(1, "old".into()),
+            state::DiffLine::Added(1, "new".into()),
+            state::DiffLine::Context(Some(2), Some(2), "same".into()),
+        ];
+        app.cached_diff.split = vec![
+            state::SplitRow {
+                left: None,
+                right: None,
+                is_hunk: Some("@@ -1,2 +1,2 @@".into()),
+            },
+            state::SplitRow {
+                left: Some((1, "old".into(), true)),
+                right: Some((1, "new".into(), true)),
+                is_hunk: None,
+            },
+        ];
+
+        // Ctrl+d and PageDown must clamp to max_diff_scroll (3 in unified).
+        let ctrl_d = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        for _ in 0..5 {
+            input::handle_key(&mut app, ctrl_d, dummy, dummy);
+        }
+        assert_eq!(app.diff_scroll, 3);
+
+        // Switching to split (only 2 rows) must clamp diff_scroll down to 1!
+        input::handle_key(&mut app, key(KeyCode::Char('v')), dummy, dummy);
+        assert_eq!(app.diff_mode, DiffViewMode::SideBySide);
+        assert_eq!(app.diff_scroll, 1);
+    }
+
+    #[test]
+    fn edit_key_blocks_deleted_file_and_guards_leading_dash_filename() {
+        let mut app = sample_state();
+        let dummy = Path::new("/tmp");
+        // Cursor starts on `z_deleted.rs` (High risk, Deleted).
+        let act = input::handle_key(&mut app, key(KeyCode::Char('e')), dummy, dummy);
+        assert_eq!(act, InputAction::Continue);
+        assert!(
+            app.status_toast
+                .as_deref()
+                .unwrap_or("")
+                .contains("Cannot edit deleted")
+        );
+
+        // Add a leading-dash file and select it.
+        app.changes.push(FileChange {
+            rel_path: "-weird.txt".into(),
+            kind: ChangeKind::Added,
+            is_dir: false,
+            is_ignored: false,
+            risk: RiskLevel::Low,
+            risk_reason: "new entry",
+            lines_added: 1,
+            lines_removed: 0,
+            size_delta: 4,
+        });
+        app.selected.push(true);
+        app.rebuild_views();
+        let weird_pos = app
+            .visible
+            .iter()
+            .position(|&i| app.changes[i].rel_path == Path::new("-weird.txt"))
+            .expect("find -weird.txt");
+        app.cursor = weird_pos;
+
+        let act2 = input::handle_key(&mut app, key(KeyCode::Char('e')), dummy, dummy);
+        match act2 {
+            InputAction::RunInSandbox { argv, .. } => {
+                assert_eq!(argv.last().map(String::as_str), Some("./-weird.txt"));
+            }
+            other => panic!("expected RunInSandbox, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn raw_patch_preserves_tabs_and_uses_dev_null_headers() {
+        let lower = tempfile::tempdir().unwrap();
+        let upper = tempfile::tempdir().unwrap();
+        std::fs::write(upper.path().join("Makefile"), "all:\n\techo ok\n").unwrap();
+
+        let change = FileChange {
+            rel_path: "Makefile".into(),
+            kind: ChangeKind::Added,
+            is_dir: false,
+            is_ignored: false,
+            risk: RiskLevel::High,
+            risk_reason: "sensitive config/script",
+            lines_added: 2,
+            lines_removed: 0,
+            size_delta: 14,
+        };
+        let preview = state::build_diff_preview(lower.path(), upper.path(), &change);
+        assert!(
+            preview
+                .raw_patch
+                .starts_with("--- /dev/null\n+++ b/Makefile\n")
+        );
+        assert!(
+            preview.raw_patch.contains("+\techo ok\n"),
+            "raw_patch must preserve literal tab characters for git apply"
+        );
+        // Terminal display line still expands tabs to spaces so ratatui cells stay aligned.
+        assert!(
+            preview
+                .unified
+                .iter()
+                .any(|l| matches!(l, state::DiffLine::Added(_, t) if t == "    echo ok"))
+        );
+    }
+
+    #[test]
+    fn refresh_after_exec_auto_switches_to_changes_on_subsequent_runs() {
+        let meta = RunMeta {
+            command_line: "interactive cockpit".into(),
+            exit_code: 0,
+            elapsed_ms: 0,
+            run_count: 0,
+            network_isolated: true,
+            landlock_enabled: true,
+            masked_secrets: vec![],
+            extra_rw_paths: vec![],
+        };
+        let mut app = AppState::new(
+            PathBuf::from("/tmp"),
+            meta,
+            ChangeSet { changes: vec![] },
+            "midnight",
+        );
+        assert_eq!(app.sidebar_mode, SidebarMode::ProjectTree);
+
+        // Run #1 produces 0 changes -> stays in ProjectTree.
+        app.refresh_after_exec(ChangeSet { changes: vec![] }, "ls".into(), 0, 5, None);
+        assert_eq!(app.sidebar_mode, SidebarMode::ProjectTree);
+
+        // Run #2 produces first real change -> switches to Changes automatically.
+        let ch = FileChange {
+            rel_path: "a.rs".into(),
+            kind: ChangeKind::Added,
+            is_dir: false,
+            is_ignored: false,
+            risk: RiskLevel::Low,
+            risk_reason: "new entry",
+            lines_added: 1,
+            lines_removed: 0,
+            size_delta: 10,
+        };
+        app.refresh_after_exec(
+            ChangeSet { changes: vec![ch] },
+            "touch a.rs".into(),
+            0,
+            5,
+            None,
+        );
+        assert_eq!(app.sidebar_mode, SidebarMode::Changes);
     }
 }

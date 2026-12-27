@@ -108,12 +108,7 @@ fn highlight_toml_yaml(line: &str, t: &Theme) -> Vec<Span<'static>> {
             Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
         )];
     }
-    if let Some(sep_idx) = line.find('=').or_else(|| line.find(": ")) {
-        let sep_len = if line[sep_idx..].starts_with(": ") {
-            2
-        } else {
-            1
-        };
+    if let Some((sep_idx, sep_len)) = find_kv_separator(line) {
         let key = &line[..sep_idx];
         let sep = &line[sep_idx..sep_idx + sep_len];
         let val = &line[sep_idx + sep_len..];
@@ -125,6 +120,43 @@ fn highlight_toml_yaml(line: &str, t: &Theme) -> Vec<Span<'static>> {
         return spans;
     }
     highlight_value_tokens(line, t)
+}
+
+/// Finds the earliest top-level `=` or `: ` separator outside quotes and comments.
+fn find_kv_separator(line: &str) -> Option<(usize, usize)> {
+    let bytes = line.as_bytes();
+    let mut in_quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => in_quote = Some(b),
+            b'#' => break,
+            b'=' => return Some((i, 1)),
+            b':' if bytes.get(i + 1) == Some(&b' ') || i + 1 == bytes.len() => {
+                let len = if bytes.get(i + 1) == Some(&b' ') {
+                    2
+                } else {
+                    1
+                };
+                return Some((i, len));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 fn highlight_json(line: &str, t: &Theme) -> Vec<Span<'static>> {
@@ -357,7 +389,7 @@ fn highlight_code(line: &str, lang: Lang, t: &Theme) -> Vec<Span<'static>> {
             i += 1;
         }
         let tok: String = chars[start..i].iter().collect();
-        let is_punct = tok.chars().all(|ch| !ch.is_whitespace());
+        let is_punct = tok.chars().all(|ch| ch.is_ascii_punctuation());
         spans.push(Span::styled(
             tok,
             Style::default().fg(if is_punct { t.dim } else { t.fg }),
@@ -600,5 +632,16 @@ mod tests {
                 .iter()
                 .any(|s| s.content == "// ok" && s.style.fg == Some(theme.dim))
         );
+    }
+
+    #[test]
+    fn yaml_colon_beats_equals_inside_quoted_value_and_unicode_not_dimmed() {
+        let theme = Theme::midnight();
+        let yaml_spans = highlight_line("url: \"https://ex.com?a=1\"", Lang::TomlYaml, &theme);
+        assert_eq!(yaml_spans[0].content.as_ref(), "url");
+        assert_eq!(yaml_spans[0].style.fg, Some(theme.cyan));
+
+        let unicode_spans = highlight_line("سلام", Lang::Rust, &theme);
+        assert_eq!(unicode_spans[0].style.fg, Some(theme.fg));
     }
 }

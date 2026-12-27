@@ -4,17 +4,23 @@
 //! `~/.local/share/safe-run/history/`) with strict owner-only `0700` permissions.
 //! Restores enforce the same traversal and symlink-ancestor guards as `apply`.
 
-use crate::apply::{assert_no_symlink_ancestors, atomic_copy_file, validate_rel_path};
+use crate::apply::{
+    assert_no_symlink_ancestors, atomic_copy_file, atomic_write_symlink, validate_rel_path,
+};
 use crate::diff::{ChangeKind, ChangeSet};
 use crate::error::{Result, SafeRunError};
+use crate::sandbox::remove_dir_all_force;
+use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_HISTORY_SNAPSHOTS: usize = 20;
 const MANIFEST_NAME: &str = "manifest.tsv";
+static SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Summary of one stored undo snapshot.
 #[derive(Debug, Clone)]
@@ -64,7 +70,8 @@ pub fn record_snapshot(
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
     let now_secs = u64::try_from(now_ms / 1000).unwrap_or(0);
-    let id = format!("{now_ms:016}-{}", std::process::id());
+    let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let id = format!("{now_ms:016}-{}-{seq:04}", std::process::id());
     let snap_dir = history_root.join(&id);
     let files_dir = snap_dir.join("files");
 
@@ -78,49 +85,55 @@ pub fn record_snapshot(
     ));
     manifest_lines.push(format!("TIMESTAMP\t{now_secs}"));
 
+    let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut entry_count = 0usize;
+
     for change in &changeset.changes {
         validate_rel_path(&change.rel_path)?;
-        let host_path = target_dir.join(&change.rel_path);
-        let rel_escaped = escape_tsv(&change.rel_path.to_string_lossy());
+        assert_no_symlink_ancestors(target_dir, &change.rel_path)?;
 
         match change.kind {
             ChangeKind::Added => {
-                // Path did not exist on host before Apply -> undo removes it.
-                let tag = if change.is_dir {
-                    "REMOVE_ADDED_DIR"
-                } else {
-                    "REMOVE_ADDED_FILE"
-                };
-                manifest_lines.push(format!("{tag}\t{rel_escaped}"));
-                entry_count += 1;
-            }
-            ChangeKind::Modified | ChangeKind::Deleted | ChangeKind::TypeChanged => {
-                let Ok(meta) = fs::symlink_metadata(&host_path) else {
-                    continue;
-                };
-                if meta.file_type().is_symlink() {
-                    let backup = files_dir.join(&change.rel_path);
-                    if let Some(parent) = backup.parent() {
-                        fs::create_dir_all(parent)?;
+                // If selective apply creates a nested file whose parent dir(s) did not exist
+                // on host (and were not explicitly listed in `changeset`), record those missing
+                // ancestor dirs so `safe-run undo` does not leave empty directories behind.
+                let mut cur = PathBuf::new();
+                let comps: Vec<_> = change.rel_path.components().collect();
+                for comp in &comps[..comps.len().saturating_sub(1)] {
+                    cur.push(comp);
+                    if fs::symlink_metadata(target_dir.join(&cur)).is_err()
+                        && seen.insert(cur.clone())
+                    {
+                        let esc = escape_tsv(&cur.to_string_lossy());
+                        manifest_lines.push(format!("REMOVE_ADDED_DIR\t{esc}"));
+                        entry_count += 1;
                     }
-                    let link_target = fs::read_link(&host_path)?;
-                    symlink(link_target, &backup)?;
-                    manifest_lines.push(format!("RESTORE_SYMLINK\t{rel_escaped}"));
-                    entry_count += 1;
-                } else if meta.is_dir() {
-                    let mode = meta.permissions().mode() & 0o777;
-                    manifest_lines.push(format!("RESTORE_DIR\t{mode:o}\t{rel_escaped}"));
-                    entry_count += 1;
-                } else if meta.is_file() {
-                    let backup = files_dir.join(&change.rel_path);
-                    if let Some(parent) = backup.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
-                    atomic_copy_file(&host_path, &backup, &meta)?;
-                    manifest_lines.push(format!("RESTORE_FILE\t{rel_escaped}"));
+                }
+
+                if seen.insert(change.rel_path.clone()) {
+                    let rel_escaped = escape_tsv(&change.rel_path.to_string_lossy());
+                    let tag = if change.is_dir {
+                        "REMOVE_ADDED_DIR"
+                    } else {
+                        "REMOVE_ADDED_FILE"
+                    };
+                    manifest_lines.push(format!("{tag}\t{rel_escaped}"));
                     entry_count += 1;
                 }
+            }
+            ChangeKind::Modified | ChangeKind::Deleted | ChangeKind::TypeChanged => {
+                // `TypeChanged` on a host directory wipes the entire subtree with
+                // `remove_dir_all_force`, so recursively back up every child inside it.
+                let recurse_dir = change.kind == ChangeKind::TypeChanged;
+                backup_host_entry(
+                    target_dir,
+                    &change.rel_path,
+                    &files_dir,
+                    recurse_dir,
+                    &mut manifest_lines,
+                    &mut seen,
+                    &mut entry_count,
+                )?;
             }
         }
     }
@@ -188,7 +201,7 @@ pub fn undo_latest(history_root: &Path, target_dir: &Path) -> Result<SnapshotSum
         return Err(SafeRunError::Undo("snapshot target mismatch".into()));
     }
 
-    // Phase 0: Validate every path before mutating host.
+    // Phase 0: Validate every path and symlink ancestor before mutating host.
     for op in &ops {
         let rel = match op {
             UndoOp::RemoveAdded { rel, .. }
@@ -197,6 +210,7 @@ pub fn undo_latest(history_root: &Path, target_dir: &Path) -> Result<SnapshotSum
             | UndoOp::RestoreDir { rel, .. } => rel,
         };
         validate_rel_path(rel)?;
+        assert_no_symlink_ancestors(target_dir, rel)?;
     }
 
     let files_dir = latest.dir.join("files");
@@ -220,12 +234,13 @@ pub fn undo_latest(history_root: &Path, target_dir: &Path) -> Result<SnapshotSum
             } else if !meta.is_dir() {
                 fs::remove_file(&dst)?;
             } else {
-                fs::remove_dir_all(&dst)?;
+                remove_dir_all_force(&dst)?;
             }
         }
     }
 
-    // Phase 2: Restore directories (shallowest first).
+    // Phase 2: Restore directories (shallowest first) with owner RWX so Phase 3 can
+    // write files into directories whose original mode was read-only (e.g. `0o555`).
     let mut dirs: Vec<(&Path, u32)> = ops
         .iter()
         .filter_map(|op| match op {
@@ -235,6 +250,7 @@ pub fn undo_latest(history_root: &Path, target_dir: &Path) -> Result<SnapshotSum
         .collect();
     dirs.sort_by_key(|(rel, _)| rel.components().count());
 
+    let mut deferred_dir_perms = Vec::with_capacity(dirs.len());
     for (rel, mode) in dirs {
         assert_no_symlink_ancestors(target_dir, rel)?;
         let dst = target_dir.join(rel);
@@ -244,7 +260,8 @@ pub fn undo_latest(history_root: &Path, target_dir: &Path) -> Result<SnapshotSum
             fs::remove_file(&dst)?;
         }
         fs::create_dir_all(&dst)?;
-        let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(mode));
+        let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(mode | 0o700));
+        deferred_dir_perms.push((dst, mode));
     }
 
     // Phase 3: Restore overwritten/deleted files and symlinks atomically.
@@ -257,7 +274,7 @@ pub fn undo_latest(history_root: &Path, target_dir: &Path) -> Result<SnapshotSum
                 if let Ok(meta) = fs::symlink_metadata(&dst)
                     && meta.is_dir()
                 {
-                    fs::remove_dir_all(&dst)?;
+                    remove_dir_all_force(&dst)?;
                 }
                 if let Some(parent) = dst.parent() {
                     fs::create_dir_all(parent)?;
@@ -269,26 +286,83 @@ pub fn undo_latest(history_root: &Path, target_dir: &Path) -> Result<SnapshotSum
                 assert_no_symlink_ancestors(target_dir, rel)?;
                 let src = files_dir.join(rel);
                 let dst = target_dir.join(rel);
-                if let Ok(meta) = fs::symlink_metadata(&dst) {
-                    if meta.is_dir() {
-                        fs::remove_dir_all(&dst)?;
-                    } else {
-                        fs::remove_file(&dst)?;
-                    }
-                }
                 if let Some(parent) = dst.parent() {
                     fs::create_dir_all(parent)?;
                 }
                 let link_target = fs::read_link(&src)?;
-                symlink(link_target, &dst)?;
+                atomic_write_symlink(&link_target, &dst)?;
             }
             UndoOp::RemoveAdded { .. } | UndoOp::RestoreDir { .. } => {}
         }
     }
 
-    // Consume snapshot after successful restore.
-    let _ = fs::remove_dir_all(&latest.dir);
+    // Phase 4: Restore exact original directory permissions deepest-first.
+    for (dst, mode) in deferred_dir_perms.into_iter().rev() {
+        let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(mode));
+    }
+
+    // Consume snapshot after successful restore (handles any read-only backup subdirs).
+    let _ = remove_dir_all_force(&latest.dir);
     Ok(latest)
+}
+
+fn backup_host_entry(
+    target_dir: &Path,
+    rel_path: &Path,
+    files_dir: &Path,
+    recurse_dir: bool,
+    manifest_lines: &mut Vec<String>,
+    seen: &mut HashSet<PathBuf>,
+    entry_count: &mut usize,
+) -> Result<()> {
+    let host_path = target_dir.join(rel_path);
+    let Ok(meta) = fs::symlink_metadata(&host_path) else {
+        return Ok(());
+    };
+
+    if seen.insert(rel_path.to_path_buf()) {
+        let rel_escaped = escape_tsv(&rel_path.to_string_lossy());
+        if meta.file_type().is_symlink() {
+            let backup = files_dir.join(rel_path);
+            if let Some(parent) = backup.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let link_target = fs::read_link(&host_path)?;
+            atomic_write_symlink(&link_target, &backup)?;
+            manifest_lines.push(format!("RESTORE_SYMLINK\t{rel_escaped}"));
+            *entry_count += 1;
+        } else if meta.is_dir() {
+            let mode = meta.permissions().mode() & 0o7777;
+            manifest_lines.push(format!("RESTORE_DIR\t{mode:o}\t{rel_escaped}"));
+            *entry_count += 1;
+        } else if meta.is_file() {
+            let backup = files_dir.join(rel_path);
+            if let Some(parent) = backup.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            atomic_copy_file(&host_path, &backup, &meta)?;
+            manifest_lines.push(format!("RESTORE_FILE\t{rel_escaped}"));
+            *entry_count += 1;
+        }
+    }
+
+    if recurse_dir && meta.is_dir() {
+        for entry in fs::read_dir(&host_path)? {
+            let entry = entry?;
+            let child_rel = rel_path.join(entry.file_name());
+            backup_host_entry(
+                target_dir,
+                &child_rel,
+                files_dir,
+                true,
+                manifest_lines,
+                seen,
+                entry_count,
+            )?;
+        }
+    }
+
+    Ok(())
 }
 
 fn ensure_private_dir(path: &Path) -> Result<()> {
@@ -300,7 +374,7 @@ fn ensure_private_dir(path: &Path) -> Result<()> {
 fn prune_old_snapshots(history_root: &Path, target_dir: &Path) {
     if let Ok(list) = list_snapshots(history_root, target_dir) {
         for stale in list.into_iter().skip(MAX_HISTORY_SNAPSHOTS) {
-            let _ = fs::remove_dir_all(&stale.dir);
+            let _ = remove_dir_all_force(&stale.dir);
         }
     }
 }
@@ -450,6 +524,118 @@ mod tests {
             list_snapshots(hist.path(), &target)
                 .expect("list")
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn undo_restores_deleted_nested_dir_type_changed_dir_and_readonly_dir() {
+        let hist = tempfile::tempdir().expect("temp history");
+        let host = tempfile::tempdir().expect("temp host");
+        let target = host.path().canonicalize().expect("canonical target");
+
+        fs::create_dir_all(target.join("del_dir/sub")).unwrap();
+        fs::write(target.join("del_dir/a.txt"), "alpha\n").unwrap();
+        fs::write(target.join("del_dir/sub/b.txt"), "beta\n").unwrap();
+        std::os::unix::fs::symlink("../a.txt", target.join("del_dir/sub/link")).unwrap();
+
+        fs::create_dir_all(target.join("swap_dir/inner")).unwrap();
+        fs::write(target.join("swap_dir/inner/data.txt"), "keep_me\n").unwrap();
+
+        fs::create_dir(target.join("ro_dir")).unwrap();
+        fs::write(target.join("ro_dir/secret.txt"), "readonly\n").unwrap();
+        fs::set_permissions(target.join("ro_dir"), fs::Permissions::from_mode(0o555)).unwrap();
+
+        let mut session = OverlaySession::create(SandboxConfig {
+            target_dir: target.clone(),
+            disable_network: true,
+            enable_landlock: false,
+            hide_secrets: false,
+            extra_rw_paths: vec![],
+            strict: false,
+        })
+        .unwrap();
+
+        let script = "rm -rf del_dir && rm -rf swap_dir && echo now_file > swap_dir \
+                      && chmod 0755 ro_dir && rm -rf ro_dir";
+        let exec = session
+            .exec(&["sh".into(), "-c".into(), script.into()])
+            .unwrap();
+        assert_eq!(exec.exit_code, 0);
+
+        let changeset = compute_changeset(&target, session.upper_dir()).unwrap();
+        record_snapshot(hist.path(), &target, &changeset).unwrap();
+
+        apply_changes(&target, session.upper_dir(), &changeset).unwrap();
+        assert!(!target.join("del_dir").exists());
+        assert!(target.join("swap_dir").is_file());
+        assert!(!target.join("ro_dir").exists());
+
+        undo_latest(hist.path(), &target).unwrap();
+        assert_eq!(
+            fs::read_to_string(target.join("del_dir/a.txt")).unwrap(),
+            "alpha\n"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("del_dir/sub/b.txt")).unwrap(),
+            "beta\n"
+        );
+        assert_eq!(
+            fs::read_link(target.join("del_dir/sub/link")).unwrap(),
+            Path::new("../a.txt")
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("swap_dir/inner/data.txt")).unwrap(),
+            "keep_me\n"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("ro_dir/secret.txt")).unwrap(),
+            "readonly\n"
+        );
+        let restored_mode = fs::metadata(target.join("ro_dir"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(restored_mode, 0o555);
+        let _ = fs::set_permissions(target.join("ro_dir"), fs::Permissions::from_mode(0o755));
+    }
+
+    #[test]
+    fn undo_removes_implicitly_created_parent_dirs_and_generates_unique_ids() {
+        let hist = tempfile::tempdir().unwrap();
+        let host = tempfile::tempdir().unwrap();
+        let upper = tempfile::tempdir().unwrap();
+        let target = host.path().canonicalize().unwrap();
+
+        fs::create_dir_all(upper.path().join("new_parent/deep")).unwrap();
+        fs::write(upper.path().join("new_parent/deep/leaf.txt"), "leaf\n").unwrap();
+
+        // Selective changeset containing ONLY the leaf file (parent dirs omitted).
+        let selective = ChangeSet {
+            changes: vec![crate::diff::FileChange {
+                rel_path: "new_parent/deep/leaf.txt".into(),
+                kind: ChangeKind::Added,
+                is_dir: false,
+                is_ignored: false,
+                risk: crate::diff::RiskLevel::Low,
+                risk_reason: "new entry",
+                lines_added: 1,
+                lines_removed: 0,
+                size_delta: 5,
+            }],
+        };
+
+        let s1 = record_snapshot(hist.path(), &target, &selective).unwrap();
+        let s2 = record_snapshot(hist.path(), &target, &selective).unwrap();
+        assert_ne!(s1.id, s2.id, "rapid snapshots must not collide on ID");
+
+        apply_changes(&target, upper.path(), &selective).unwrap();
+        assert!(target.join("new_parent/deep/leaf.txt").exists());
+
+        undo_latest(hist.path(), &target).unwrap();
+        assert!(
+            !target.join("new_parent").exists(),
+            "implicitly created parent dirs must be cleaned up by undo"
         );
     }
 }

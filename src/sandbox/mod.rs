@@ -50,26 +50,29 @@ impl Drop for SessionGuard {
 
 /// Recursively relaxes restrictive directory permissions (like overlayfs `work/work`
 /// created with mode `0000`) so unprivileged cleanup never fails with `EACCES`.
+/// Safely handles files and dangling symlinks via `symlink_metadata`.
 pub(crate) fn remove_dir_all_force(path: &Path) -> std::io::Result<()> {
-    if !path.exists() {
-        return Ok(());
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+
+    if !meta.is_dir() {
+        return fs::remove_file(path);
     }
 
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && meta.is_dir()
-    {
-        let mode = meta.permissions().mode();
-        if (mode & 0o700) != 0o700 {
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700));
-        }
-        if let Ok(entries) = fs::read_dir(path) {
-            for entry in entries.flatten() {
-                let child_path = entry.path();
-                if let Ok(child_meta) = fs::symlink_metadata(&child_path)
-                    && child_meta.is_dir()
-                {
-                    let _ = remove_dir_all_force(&child_path);
-                }
+    let mode = meta.permissions().mode();
+    if (mode & 0o700) != 0o700 {
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700));
+    }
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let child_path = entry.path();
+            if let Ok(child_meta) = fs::symlink_metadata(&child_path)
+                && child_meta.is_dir()
+            {
+                let _ = remove_dir_all_force(&child_path);
             }
         }
     }
@@ -91,4 +94,28 @@ pub trait SandboxSession {
     fn exec(&mut self, command: &[String]) -> Result<ExecOutcome>;
     fn upper_dir(&self) -> &Path;
     fn masked_secrets(&self) -> &[PathBuf];
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remove_dir_all_force_handles_readonly_dirs_files_and_dangling_symlinks() {
+        let base = tempfile::tempdir().unwrap();
+
+        let dangling = base.path().join("dangling_link");
+        std::os::unix::fs::symlink("/nonexistent/target/xyz", &dangling).unwrap();
+        assert!(fs::symlink_metadata(&dangling).is_ok());
+        remove_dir_all_force(&dangling).unwrap();
+        assert!(fs::symlink_metadata(&dangling).is_err());
+
+        let locked = base.path().join("locked_tree");
+        fs::create_dir_all(locked.join("inner")).unwrap();
+        fs::write(locked.join("inner/f.txt"), "x").unwrap();
+        fs::set_permissions(locked.join("inner"), fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+        remove_dir_all_force(&locked).unwrap();
+        assert!(!locked.exists());
+    }
 }

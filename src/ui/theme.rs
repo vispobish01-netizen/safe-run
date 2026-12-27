@@ -274,20 +274,23 @@ fn load_pywal_theme() -> Option<Theme> {
 fn parse_key_value_palette(raw: &str, label: &str) -> Option<Theme> {
     let mut pairs: Vec<(&str, &str)> = Vec::new();
     for line in raw.lines() {
-        let trimmed = line.split('#').next().unwrap_or("");
-        // Keep `#RRGGBB` inside quotes by splitting on `=` first on the original line.
-        let Some((k, v_raw)) = line.split_once('=') else {
-            let _ = trimmed;
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('[') {
+            continue;
+        }
+        let Some((k, v_raw)) = trimmed.split_once('=') else {
             continue;
         };
         let key = k.trim();
-        let val = v_raw
-            .trim()
-            .trim_start_matches(['"', '\''])
-            .split(['"', '\''])
-            .next()
-            .unwrap_or("")
-            .trim();
+        let v_trimmed = v_raw.trim();
+        let val = if let Some(rest) = v_trimmed.strip_prefix('"') {
+            rest.split('"').next().unwrap_or("").trim()
+        } else if let Some(rest) = v_trimmed.strip_prefix('\'') {
+            rest.split('\'').next().unwrap_or("").trim()
+        } else {
+            // Unquoted value like `#1a1b26 # inline comment` -> take first whitespace token.
+            v_trimmed.split_whitespace().next().unwrap_or("").trim()
+        };
         if !key.is_empty() && !val.is_empty() {
             pairs.push((key, val));
         }
@@ -349,18 +352,37 @@ fn parse_key_value_palette(raw: &str, label: &str) -> Option<Theme> {
 fn parse_pywal_json(raw: &str) -> Option<Theme> {
     let find_hex = |key: &str| -> Option<(u8, u8, u8)> {
         let pat = format!("\"{key}\"");
-        let pos = raw.find(&pat)? + pat.len();
-        let rest = &raw[pos..];
-        let hash = rest.find('#')?;
-        let candidate = rest.get(hash..hash + 7)?;
-        parse_hex_color(candidate)
+        let mut search_from = 0usize;
+        while let Some(rel_pos) = raw[search_from..].find(&pat) {
+            let after_key = search_from + rel_pos + pat.len();
+            search_from = after_key;
+            let rest = raw[after_key..].trim_start();
+            let Some(after_colon) = rest.strip_prefix(':') else {
+                continue;
+            };
+            let after_colon = after_colon.trim_start();
+            let Some(after_quote) = after_colon.strip_prefix('"') else {
+                continue;
+            };
+            let Some(end_quote) = after_quote.find('"') else {
+                continue;
+            };
+            if let Some(rgb) = parse_hex_color(&after_quote[..end_quote]) {
+                return Some(rgb);
+            }
+        }
+        None
     };
 
     let bg = find_hex("background").or_else(|| find_hex("color0"))?;
     let is_light = luminance(bg) > 0.65;
     let fg = find_hex("foreground")
         .or_else(|| find_hex("color7"))
-        .unwrap_or((0xD8, 0xDE, 0xE9));
+        .unwrap_or(if is_light {
+            (0x1E, 0x22, 0x2A)
+        } else {
+            (0xD8, 0xDE, 0xE9)
+        });
     let cyan = find_hex("color6")
         .or_else(|| find_hex("color4"))
         .unwrap_or((0x56, 0xD4, 0xDD));
@@ -485,5 +507,33 @@ mod tests {
     #[test]
     fn encodes_base64_for_osc52() {
         assert_eq!(base64_encode(b"safe-run"), "c2FmZS1ydW4=");
+    }
+
+    #[test]
+    fn ignores_toml_comments_and_parses_unquoted_and_pywal_safely() {
+        let toml = r##"
+            # background = "#ff0000"
+            [colors]
+            background = "#101520"
+            green = #44cc88 # inline comment
+        "##;
+        let theme = parse_key_value_palette(toml, "test").expect("parse toml");
+        assert_eq!(theme.bg, Color::Rgb(0x10, 0x15, 0x20));
+        assert_eq!(theme.green, Color::Rgb(0x44, 0xcc, 0x88));
+
+        let pywal = r##"{
+            "wallpaper": "/home/user/background.png",
+            "special": {
+                "background": "#f5f5f5",
+                "cursor": "#111111"
+            },
+            "colors": {
+                "color1": "#cc2233"
+            }
+        }"##;
+        let wal = parse_pywal_json(pywal).expect("parse pywal");
+        assert_eq!(wal.bg, Color::Rgb(0xf5, 0xf5, 0xf5));
+        assert_eq!(wal.fg, Color::Rgb(0x1e, 0x22, 0x2a));
+        assert_eq!(wal.red, Color::Rgb(0xcc, 0x22, 0x33));
     }
 }

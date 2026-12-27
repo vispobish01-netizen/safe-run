@@ -7,7 +7,7 @@ use std::path::PathBuf;
 /// Examples:
 ///   safe-run                                       # Open Sandbox Cockpit on current dir
 ///   safe-run --no-net cargo fmt                    # Run command & review changes
-///   safe-run --hide-secrets -w ~/.claude claude    # Sandbox an AI coding agent
+///   safe-run claude                                # Sandbox an AI coding agent (zero-config)
 #[derive(Debug, Parser)]
 #[command(
     name = "safe-run",
@@ -38,8 +38,8 @@ pub struct Cli {
     #[arg(long = "no-landlock")]
     pub no_landlock: bool,
 
-    /// Maximum lockdown: enable `--no-net` and `--hide-secrets`, and disable automatic
-    /// per-tool write profiles (`agy`, `claude`, `opencode`, `cargo`, `nvim`, etc.).
+    /// Maximum lockdown: isolate network (`--no-net`), mask host secrets, and disable
+    /// automatic per-tool write profiles (`agy`, `claude`, `opencode`, `cargo`, `nvim`, etc.).
     #[arg(long = "strict")]
     pub strict: bool,
 

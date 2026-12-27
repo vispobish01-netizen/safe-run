@@ -395,10 +395,14 @@ fn render_changes_list(frame: &mut Frame, area: Rect, app: &AppState) {
 fn render_project_tree(frame: &mut Frame, area: Rect, app: &AppState) {
     let t = &app.theme;
     let active = app.focus == FocusPane::Files;
-    let title = format!(
-        " [1] Project Tree ({}) · [f] Changes({}) ",
-        app.tree_entries.len(),
+    let active_changes = if app.hide_ignored {
+        app.changes.len().saturating_sub(app.ignored_count())
+    } else {
         app.changes.len()
+    };
+    let title = format!(
+        " [1] Project Tree ({}) · [f] Changes({active_changes}) ",
+        app.tree_entries.len(),
     );
 
     let items: Vec<ListItem> = app
@@ -602,7 +606,6 @@ fn render_unified_lines(app: &AppState) -> Vec<Line<'static>> {
 fn render_split_lines(app: &AppState, inner_width: usize) -> Vec<Line<'static>> {
     let t = &app.theme;
     let half = inner_width.saturating_sub(3) / 2;
-    let text_w = half.saturating_sub(6);
 
     app.cached_diff
         .split
@@ -617,7 +620,9 @@ fn render_split_lines(app: &AppState, inner_width: usize) -> Vec<Line<'static>> 
 
             let left_span = match &row.left {
                 Some((ln, txt, deleted)) => {
-                    let s = format!("{:>4} {:<w$}", ln, truncate(txt, text_w), w = text_w);
+                    let prefix = format!("{ln:>4} ");
+                    let body_w = half.saturating_sub(prefix.len());
+                    let s = format!("{prefix}{}", pad_to_width(txt, body_w));
                     Span::styled(s, Style::default().fg(if *deleted { t.red } else { t.fg }))
                 }
                 None => Span::raw(" ".repeat(half)),
@@ -625,7 +630,9 @@ fn render_split_lines(app: &AppState, inner_width: usize) -> Vec<Line<'static>> 
 
             let right_span = match &row.right {
                 Some((ln, txt, added)) => {
-                    let s = format!("{:>4} {:<w$}", ln, truncate(txt, text_w), w = text_w);
+                    let prefix = format!("{ln:>4} ");
+                    let body_w = half.saturating_sub(prefix.len());
+                    let s = format!("{prefix}{}", pad_to_width(txt, body_w));
                     Span::styled(s, Style::default().fg(if *added { t.green } else { t.fg }))
                 }
                 None => Span::raw(" ".repeat(half)),
@@ -706,24 +713,87 @@ fn count_kinds(app: &AppState) -> (usize, usize, usize) {
     (a, m, d)
 }
 
-fn truncate(s: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
+fn char_display_width(ch: char) -> usize {
+    let mut buf = [0u8; 4];
+    let s: &str = ch.encode_utf8(&mut buf);
+    Span::raw(s).width()
+}
+
+fn truncate(s: &str, max_width: usize) -> String {
+    if max_width == 0 {
         return String::new();
     }
-    if s.chars().count() <= max_chars {
+    if Span::raw(s).width() <= max_width {
         return s.to_string();
     }
-    let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+    let limit = max_width.saturating_sub(1);
+    let mut out = String::new();
+    let mut w = 0usize;
+    for ch in s.chars() {
+        let cw = char_display_width(ch);
+        if w + cw > limit {
+            break;
+        }
+        out.push(ch);
+        w += cw;
+    }
     out.push('…');
+    out
+}
+
+/// Truncates `s` to at most `target_width` terminal cells and pads with spaces
+/// to exactly `target_width` cells (keeps split-diff center rail straight on CJK/emoji/RTL).
+fn pad_to_width(s: &str, target_width: usize) -> String {
+    let mut out = truncate(s, target_width);
+    let used = Span::raw(out.as_str()).width();
+    if used < target_width {
+        out.extend(std::iter::repeat_n(' ', target_width - used));
+    }
     out
 }
 
 fn format_bytes(delta: i64) -> String {
     let sign = if delta >= 0 { "+" } else { "-" };
     let abs = delta.unsigned_abs();
-    if abs < 1024 {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * 1024;
+    const GB: u64 = 1024 * 1024 * 1024;
+    if abs < KB {
         format!("{sign}{abs}B")
+    } else if abs < MB {
+        format!("{sign}{:.1}KB", abs as f64 / KB as f64)
+    } else if abs < GB {
+        format!("{sign}{:.1}MB", abs as f64 / MB as f64)
     } else {
-        format!("{sign}{:.1}KB", abs as f64 / 1024.0)
+        format!("{sign}{:.1}GB", abs as f64 / GB as f64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pad_to_width_aligns_ascii_cjk_persian_and_truncates_cleanly() {
+        for sample in [
+            "hello",
+            "سلام دنیا",
+            "日本語テスト",
+            "very long ascii line here",
+        ] {
+            let fitted = pad_to_width(sample, 10);
+            assert_eq!(
+                Span::raw(fitted.as_str()).width(),
+                10,
+                "fitted string `{fitted}` must have exact display width 10"
+            );
+        }
+    }
+
+    #[test]
+    fn format_bytes_scales_across_units() {
+        assert_eq!(format_bytes(512), "+512B");
+        assert_eq!(format_bytes(-2048), "-2.0KB");
+        assert_eq!(format_bytes(3 * 1024 * 1024), "+3.0MB");
     }
 }

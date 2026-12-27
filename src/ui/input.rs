@@ -1,10 +1,11 @@
-use crate::diff::RiskLevel;
+use crate::diff::{ChangeKind, RiskLevel};
 use crate::ui::state::{
     AppState, DiffViewMode, FocusPane, InputMode, Modal, SidebarMode, SortMode,
 };
 use crate::ui::theme::{next_theme_name, osc52_copy, resolve_theme};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -12,7 +13,11 @@ pub(crate) enum InputAction {
     Continue,
     Apply,
     Rollback,
-    RunInSandbox { argv: Vec<String>, label: String },
+    RunInSandbox {
+        argv: Vec<String>,
+        label: String,
+        notice: Option<String>,
+    },
 }
 
 pub(crate) fn handle_key(
@@ -122,6 +127,7 @@ pub(crate) fn handle_key(
                         return InputAction::RunInSandbox {
                             argv: vec![shell, "-c".into(), trimmed.clone()],
                             label: trimmed,
+                            notice: None,
                         };
                     }
                 }
@@ -137,11 +143,11 @@ pub(crate) fn handle_key(
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         match key.code {
             KeyCode::Char('d') => {
-                app.diff_scroll = app.diff_scroll.saturating_add(12);
+                app.scroll_diff_by(12);
                 return InputAction::Continue;
             }
             KeyCode::Char('u') => {
-                app.diff_scroll = app.diff_scroll.saturating_sub(12);
+                app.scroll_diff_by(-12);
                 return InputAction::Continue;
             }
             _ => {}
@@ -177,24 +183,35 @@ pub(crate) fn handle_key(
             return InputAction::RunInSandbox {
                 label: format!("{shell} (interactive shell)"),
                 argv: vec![shell],
+                notice: None,
             };
         }
         KeyCode::Char('e') => {
-            if let Some(rel) = app.current_rel_path().map(Path::to_path_buf)
+            if app
+                .current_change()
+                .is_some_and(|ch| ch.kind == ChangeKind::Deleted)
+            {
+                app.status_toast =
+                    Some("Cannot edit deleted entry — press Space to uncheck deletion.".into());
+            } else if let Some(rel) = app.current_rel_path().map(Path::to_path_buf)
                 && !app.current_is_dir()
             {
                 let rel_str = rel.display().to_string();
+                let arg_path = if rel_str.starts_with('-') {
+                    format!("./{rel_str}")
+                } else {
+                    rel_str.clone()
+                };
                 let (mut argv, fallback_notice) = resolve_sandbox_editor();
-                if let Some(msg) = fallback_notice {
-                    app.status_toast = Some(msg);
-                }
-                argv.push(rel_str.clone());
+                argv.push(arg_path);
                 return InputAction::RunInSandbox {
                     label: format!("{} {rel_str}", argv[0]),
                     argv,
+                    notice: fallback_notice,
                 };
+            } else {
+                app.status_toast = Some("Select a file to edit inside sandbox (e).".into());
             }
-            app.status_toast = Some("Select a file to edit inside sandbox (e).".into());
         }
         KeyCode::Char('f' | 'F') => {
             app.sidebar_mode = match app.sidebar_mode {
@@ -221,6 +238,7 @@ pub(crate) fn handle_key(
                 DiffViewMode::Unified => DiffViewMode::SideBySide,
                 DiffViewMode::SideBySide => DiffViewMode::Unified,
             };
+            app.clamp_diff_scroll();
         }
         KeyCode::Char('s') => {
             app.sort_mode = match app.sort_mode {
@@ -278,8 +296,8 @@ pub(crate) fn handle_key(
             }
             app.status_toast = Some(format!("Deselected {dropped} high-risk item(s)."));
         }
-        KeyCode::PageDown => app.diff_scroll = app.diff_scroll.saturating_add(12),
-        KeyCode::PageUp => app.diff_scroll = app.diff_scroll.saturating_sub(12),
+        KeyCode::PageDown => app.scroll_diff_by(12),
+        KeyCode::PageUp => app.scroll_diff_by(-12),
         KeyCode::Char('j') | KeyCode::Down => match app.focus {
             FocusPane::Files => {
                 let len = app.active_list_len();
@@ -288,7 +306,7 @@ pub(crate) fn handle_key(
                     app.diff_scroll = 0;
                 }
             }
-            FocusPane::Diff => app.diff_scroll = app.diff_scroll.saturating_add(1),
+            FocusPane::Diff => app.scroll_diff_by(1),
         },
         KeyCode::Char('k') | KeyCode::Up => match app.focus {
             FocusPane::Files => {
@@ -297,7 +315,7 @@ pub(crate) fn handle_key(
                     app.diff_scroll = 0;
                 }
             }
-            FocusPane::Diff => app.diff_scroll = app.diff_scroll.saturating_sub(1),
+            FocusPane::Diff => app.scroll_diff_by(-1),
         },
         KeyCode::Char('g') | KeyCode::Home => match app.focus {
             FocusPane::Files => {
@@ -315,11 +333,7 @@ pub(crate) fn handle_key(
                 }
             }
             FocusPane::Diff => {
-                let max_scroll = app
-                    .diff_line_count()
-                    .saturating_sub(1)
-                    .min(u16::MAX as usize);
-                app.diff_scroll = max_scroll as u16;
+                app.diff_scroll = app.max_diff_scroll();
             }
         },
         KeyCode::Enter | KeyCode::Char('y') => return request_apply(app),
@@ -370,16 +384,19 @@ fn execute_palette_command(
         "tree" => {
             app.sidebar_mode = SidebarMode::ProjectTree;
             app.cursor = 0;
+            app.diff_scroll = 0;
         }
         "changes" => {
             app.sidebar_mode = SidebarMode::Changes;
             app.cursor = 0;
+            app.diff_scroll = 0;
         }
         "shell" => {
             let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
             return InputAction::RunInSandbox {
                 label: format!("{shell} (interactive shell)"),
                 argv: vec![shell],
+                notice: None,
             };
         }
         "run" | "exec" => {
@@ -390,6 +407,7 @@ fn execute_palette_command(
                 return InputAction::RunInSandbox {
                     argv: vec![shell, "-c".into(), rest.to_string()],
                     label: rest.to_string(),
+                    notice: None,
                 };
             }
         }
@@ -413,8 +431,14 @@ fn execute_palette_command(
             _ => app.status_toast = Some("Usage: :sort risk|path".into()),
         },
         "view" => match rest.to_ascii_lowercase().as_str() {
-            "split" | "side" => app.diff_mode = DiffViewMode::SideBySide,
-            "unified" => app.diff_mode = DiffViewMode::Unified,
+            "split" | "side" => {
+                app.diff_mode = DiffViewMode::SideBySide;
+                app.clamp_diff_scroll();
+            }
+            "unified" => {
+                app.diff_mode = DiffViewMode::Unified;
+                app.clamp_diff_scroll();
+            }
             _ => app.status_toast = Some("Usage: :view split|unified".into()),
         },
         "theme" => {
@@ -433,9 +457,13 @@ fn execute_palette_command(
                 rest
             };
             let patch = app.export_selected_patch(target_dir, upper_dir);
-            match fs::write(out_path, patch) {
-                Ok(()) => app.status_toast = Some(format!("Exported patch -> {out_path}")),
-                Err(e) => app.status_toast = Some(format!("Export failed: {e}")),
+            if patch.is_empty() {
+                app.status_toast = Some("No selected text diffs to export.".into());
+            } else {
+                match fs::write(out_path, patch) {
+                    Ok(()) => app.status_toast = Some(format!("Exported patch -> {out_path}")),
+                    Err(e) => app.status_toast = Some(format!("Export failed: {e}")),
+                }
             }
         }
         _ => {
@@ -511,7 +539,11 @@ fn find_installed_terminal_editor() -> String {
     let path_var = std::env::var_os("PATH").unwrap_or_default();
     for candidate in TERMINAL_EDITOR_FALLBACKS {
         for dir in std::env::split_paths(&path_var) {
-            if dir.join(candidate).is_file() {
+            let full = dir.join(candidate);
+            if let Ok(meta) = fs::metadata(&full)
+                && meta.is_file()
+                && (meta.permissions().mode() & 0o111) != 0
+            {
                 return (*candidate).to_string();
             }
         }

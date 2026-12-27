@@ -83,17 +83,16 @@ pub(crate) fn render_audit_modal(frame: &mut Frame, area: Rect, app: &AppState) 
         ])
     };
 
-    let high = app
-        .changes
-        .iter()
-        .filter(|c| c.risk == RiskLevel::High)
-        .count();
-    let deletes = app
-        .changes
+    let active: Vec<_> = app.changes.iter().filter(|c| !c.is_ignored).collect();
+    let ignored_count = app.changes.len().saturating_sub(active.len());
+    let high = active.iter().filter(|c| c.risk == RiskLevel::High).count();
+    let deletes = active
         .iter()
         .filter(|c| c.kind == ChangeKind::Deleted)
         .count();
-    let total_bytes: i64 = app.changes.iter().map(|c| c.size_delta).sum();
+    let total_bytes: i64 = active
+        .iter()
+        .fold(0i64, |acc, c| acc.saturating_add(c.size_delta));
 
     let secrets_detail = if app.meta.masked_secrets.is_empty() {
         "no host credential dirs found (or exposed via --allow-secrets)".to_string()
@@ -160,7 +159,11 @@ pub(crate) fn render_audit_modal(frame: &mut Frame, area: Rect, app: &AppState) 
         Line::from(vec![
             Span::styled("  Changes: ", Style::default().fg(t.dim)),
             Span::styled(
-                format!("{} total", app.changes.len()),
+                if ignored_count > 0 {
+                    format!("{} (+{} ignored)", active.len(), ignored_count)
+                } else {
+                    format!("{} total", active.len())
+                },
                 Style::default().fg(t.fg),
             ),
             Span::styled("  │  High-Risk: ", Style::default().fg(t.dim)),
@@ -190,10 +193,16 @@ pub(crate) fn render_audit_modal(frame: &mut Frame, area: Rect, app: &AppState) 
             .take(3)
             .map(|p| p.display().to_string())
             .collect();
+        let extra = app.meta.masked_secrets.len().saturating_sub(3);
+        let suffix = if extra > 0 {
+            format!(" (+{extra} more)")
+        } else {
+            String::new()
+        };
         lines.insert(
-            7,
+            6,
             Line::styled(
-                format!("    masked: {}", preview.join(", ")),
+                format!("    masked: {}{suffix}", preview.join(", ")),
                 Style::default().fg(t.dim),
             ),
         );

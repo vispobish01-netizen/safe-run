@@ -37,7 +37,13 @@ pub fn run() -> Result<i32> {
 
     // Handle built-in `safe-run undo` and `safe-run history` commands when no
     // execution-only flags were specified.
-    let no_exec_flags = !cli.no_net && !cli.dry_run && !cli.yes && !cli.strict;
+    let no_exec_flags = !cli.no_net
+        && !cli.dry_run
+        && !cli.yes
+        && !cli.strict
+        && !cli.no_landlock
+        && !cli.allow_secrets
+        && cli.allow_write.is_empty();
     if no_exec_flags && cli.command.len() == 1 {
         match cli.command[0].as_str() {
             "undo" => return run_undo(&target_dir),
@@ -124,18 +130,30 @@ pub fn run() -> Result<i32> {
             extra_rw_paths,
         };
 
-        match ui::run_tui(&target_dir, &mut session, meta, changeset, &cli.theme)? {
-            TuiOutcome::Apply(selected) if !selected.is_empty() => {
+        let started_with_cmd = !cli.command.is_empty();
+        let tui_exit = match ui::run_tui(&target_dir, &mut session, meta, changeset, &cli.theme)? {
+            TuiOutcome::Apply {
+                changeset: selected,
+                exit_code: last_code,
+            } if !selected.is_empty() => {
                 apply_with_undo_backup(&target_dir, session.upper_dir(), &selected)?;
+                last_code
             }
-            TuiOutcome::Apply(_) | TuiOutcome::Rollback => {
+            TuiOutcome::Apply {
+                exit_code: last_code,
+                ..
+            }
+            | TuiOutcome::Rollback {
+                exit_code: last_code,
+            } => {
                 println!(
                     "{} Changes discarded (host directory untouched).",
                     "[safe-run]".yellow().bold()
                 );
+                last_code
             }
-        }
-        return Ok(exit_code);
+        };
+        return Ok(if started_with_cmd { tui_exit } else { 0 });
     }
 
     // Plain mode or non-interactive fallback.
@@ -167,6 +185,8 @@ fn apply_with_undo_backup(
     upper_dir: &Path,
     changeset: &ChangeSet,
 ) -> Result<()> {
+    // Validate traversal & symlink-ancestor invariants BEFORE writing an undo snapshot.
+    apply::validate_changeset(target_dir, changeset)?;
     let history_root = history::default_history_root()?;
     let snap = history::record_snapshot(&history_root, target_dir, changeset)?;
     apply_changes(target_dir, upper_dir, changeset)?;

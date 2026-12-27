@@ -411,3 +411,67 @@ fn e2e_apply_history_and_undo_restores_host_directory() {
     );
     assert!(!target.join("added.txt").exists());
 }
+
+#[test]
+fn e2e_rm_rf_directory_and_type_change_apply_then_undo_recovers_all_nested_files() {
+    let data_home = cache_tempdir("sr-e2e-data2-");
+    let proj = cache_tempdir("sr-e2e-undo2-");
+    let target = proj.path().canonicalize().expect("canonical target");
+
+    fs::create_dir_all(target.join("nested_dir/sub")).unwrap();
+    fs::write(target.join("nested_dir/top.txt"), "top-secret\n").unwrap();
+    fs::write(target.join("nested_dir/sub/deep.txt"), "deep-secret\n").unwrap();
+    symlink("../top.txt", target.join("nested_dir/sub/ref")).unwrap();
+
+    fs::create_dir_all(target.join("swap_dir/inner")).unwrap();
+    fs::write(target.join("swap_dir/inner/data.txt"), "important\n").unwrap();
+
+    let apply_out = Command::new(bin())
+        .env("XDG_DATA_HOME", data_home.path())
+        .args([
+            "--dir",
+            target.to_str().unwrap(),
+            "--no-net",
+            "--yes",
+            "sh",
+            "-c",
+            "rm -rf nested_dir && rm -rf swap_dir && echo replaced > swap_dir",
+        ])
+        .output()
+        .expect("spawn safe-run apply");
+    assert!(
+        apply_out.status.success(),
+        "apply stderr: {}",
+        String::from_utf8_lossy(&apply_out.stderr)
+    );
+    assert!(!target.join("nested_dir").exists());
+    assert!(target.join("swap_dir").is_file());
+
+    let undo_out = Command::new(bin())
+        .env("XDG_DATA_HOME", data_home.path())
+        .args(["--dir", target.to_str().unwrap(), "undo"])
+        .output()
+        .expect("spawn safe-run undo");
+    assert!(
+        undo_out.status.success(),
+        "undo stderr: {}",
+        String::from_utf8_lossy(&undo_out.stderr)
+    );
+
+    assert_eq!(
+        fs::read_to_string(target.join("nested_dir/top.txt")).unwrap(),
+        "top-secret\n"
+    );
+    assert_eq!(
+        fs::read_to_string(target.join("nested_dir/sub/deep.txt")).unwrap(),
+        "deep-secret\n"
+    );
+    assert_eq!(
+        fs::read_link(target.join("nested_dir/sub/ref")).unwrap(),
+        Path::new("../top.txt")
+    );
+    assert_eq!(
+        fs::read_to_string(target.join("swap_dir/inner/data.txt")).unwrap(),
+        "important\n"
+    );
+}

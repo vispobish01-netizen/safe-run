@@ -168,8 +168,7 @@ impl SandboxSession for OverlaySession {
                 drop(err_read_fd);
 
                 let setup_result: std::result::Result<(), String> = (|| {
-                    unshare(clone_flags)
-                        .map_err(|e| format!("unshare({clone_flags:?}) failed: {e}"))?;
+                    unshare(clone_flags).map_err(|e| format_unshare_error(clone_flags, e))?;
 
                     fs::write("/proc/self/setgroups", "deny")
                         .map_err(|e| format!("failed to write /proc/self/setgroups: {e}"))?;
@@ -194,7 +193,7 @@ impl SandboxSession for OverlaySession {
                         MsFlags::empty(),
                         Some(mount_opts.as_str()),
                     )
-                    .map_err(|e| format!("overlayfs mount failed: {e}"))?;
+                    .map_err(|e| format_overlay_mount_error(&self.config.target_dir, e))?;
 
                     for mask in &self.secret_masks {
                         let stub = if mask.is_dir {
@@ -335,14 +334,49 @@ fn escape_overlay_opt(path: &Path) -> std::result::Result<String, SafeRunError> 
     Ok(escaped)
 }
 
+fn format_unshare_error(flags: CloneFlags, err: nix::errno::Errno) -> String {
+    if matches!(err, nix::errno::Errno::EPERM | nix::errno::Errno::EACCES) {
+        format!(
+            "unshare({flags:?}) failed: {err} (unprivileged user namespaces are restricted on this host — on Ubuntu 24.04+ check AppArmor `kernel.apparmor_restrict_unprivileged_userns`, or on Debian/hardened kernels check `sysctl kernel.unprivileged_userns_clone=1`)"
+        )
+    } else {
+        format!("unshare({flags:?}) failed: {err}")
+    }
+}
+
+fn format_overlay_mount_error(target_dir: &Path, err: nix::errno::Errno) -> String {
+    match err {
+        nix::errno::Errno::EINVAL | nix::errno::Errno::EOPNOTSUPP => format!(
+            "overlayfs mount over {} failed: {err} (requires Linux >= 5.11 with rootless overlayfs `userxattr` support; lowerdir on FUSE/ecryptfs/nested overlayfs may be unsupported — try setting `SAFE_RUN_TMPDIR` to a local ext4/btrfs/xfs path)",
+            target_dir.display()
+        ),
+        nix::errno::Errno::ENOSPC => format!(
+            "overlayfs mount over {} failed: {err} (sandbox scratch filesystem is full — set `SAFE_RUN_TMPDIR` to a directory with more free space)",
+            target_dir.display()
+        ),
+        _ => format!(
+            "overlayfs mount over {} failed: {err}",
+            target_dir.display()
+        ),
+    }
+}
+
 fn create_session_dir(target_dir: &Path) -> Result<PathBuf> {
     let candidates: Vec<PathBuf> = [
-        std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+        std::env::var_os("SAFE_RUN_TMPDIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+        std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
         Some(std::env::temp_dir()),
     ]
     .into_iter()
     .flatten()
-    .filter(|dir| dir.is_dir() && !dir.starts_with(target_dir))
+    .filter_map(|dir| {
+        let canon = dir.canonicalize().ok()?;
+        (canon.is_dir() && !canon.starts_with(target_dir)).then_some(canon)
+    })
     .collect();
 
     for base in candidates {
@@ -356,15 +390,16 @@ fn create_session_dir(target_dir: &Path) -> Result<PathBuf> {
     }
 
     Err(SafeRunError::SandboxSetup(format!(
-        "could not create sandbox session directory outside {}",
+        "could not create sandbox session directory outside {} (set `SAFE_RUN_TMPDIR` to a writable directory with free space)",
         target_dir.display()
     )))
 }
 
 fn discover_host_secrets(target_dir: &Path) -> Vec<SecretMask> {
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+    let Some(raw_home) = std::env::var_os("HOME").map(PathBuf::from) else {
         return Vec::new();
     };
+    let home = raw_home.canonicalize().unwrap_or(raw_home);
     let mut masks = Vec::new();
 
     for rel in SECRET_DIRS {
@@ -372,6 +407,7 @@ fn discover_host_secrets(target_dir: &Path) -> Vec<SecretMask> {
         if let Ok(meta) = fs::symlink_metadata(&p)
             && meta.is_dir()
             && !p.starts_with(target_dir)
+            && !target_dir.starts_with(&p)
         {
             masks.push(SecretMask {
                 host_path: p,
@@ -385,6 +421,7 @@ fn discover_host_secrets(target_dir: &Path) -> Vec<SecretMask> {
         if let Ok(meta) = fs::symlink_metadata(&p)
             && meta.is_file()
             && !p.starts_with(target_dir)
+            && !target_dir.starts_with(&p)
         {
             masks.push(SecretMask {
                 host_path: p,
@@ -408,6 +445,37 @@ mod tests {
     fn escapes_overlay_option_special_chars() {
         let p = Path::new("/tmp/a,b:c\\d");
         assert_eq!(escape_overlay_opt(p).unwrap(), r"/tmp/a\,b\:c\\d");
+    }
+
+    #[test]
+    fn discover_host_secrets_never_masks_ancestor_of_target_dir() {
+        let fake_home = tempfile::tempdir().unwrap();
+        let ssh_sub = fake_home.path().join(".ssh/my-keys");
+        fs::create_dir_all(&ssh_sub).unwrap();
+        let target = ssh_sub.canonicalize().unwrap();
+
+        let orig_home = std::env::var_os("HOME");
+        // SAFETY: Unit tests execute serially (`--test-threads=1`); env is restored below.
+        unsafe { std::env::set_var("HOME", fake_home.path()) };
+        let masks = discover_host_secrets(&target);
+        if let Some(h) = orig_home {
+            // SAFETY: Restoring original `HOME` in single-threaded test run.
+            unsafe { std::env::set_var("HOME", h) };
+        }
+
+        assert!(
+            masks.is_empty(),
+            "must never mask ~/.ssh when target_dir is inside ~/.ssh"
+        );
+    }
+
+    #[test]
+    fn kernel_error_formatters_include_actionable_diagnostics() {
+        let u = format_unshare_error(CloneFlags::CLONE_NEWUSER, nix::errno::Errno::EPERM);
+        assert!(u.contains("apparmor_restrict_unprivileged_userns"));
+
+        let o = format_overlay_mount_error(Path::new("/proj"), nix::errno::Errno::ENOSPC);
+        assert!(o.contains("SAFE_RUN_TMPDIR"));
     }
 
     #[test]

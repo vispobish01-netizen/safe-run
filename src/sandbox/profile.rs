@@ -76,11 +76,36 @@ pub(crate) fn resolve_for_command(command: &[String], strict: bool) -> ResolvedP
         _ => return ResolvedProfile::default(),
     };
 
-    let extra_rw_paths = rel_paths
-        .iter()
-        .map(|rel| home.join(rel))
-        .filter_map(|p| p.canonicalize().ok())
-        .collect();
+    let mut candidates: Vec<PathBuf> = rel_paths.iter().map(|rel| home.join(rel)).collect();
+
+    // Respect custom toolchain env overrides (`CARGO_HOME`, `RUSTUP_HOME`, `GOPATH`)
+    // so NixOS / custom-XDG setups stay zero-config without widening permissions.
+    match name {
+        "cargo" => {
+            for var in ["CARGO_HOME", "RUSTUP_HOME"] {
+                if let Some(val) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+                    candidates.push(PathBuf::from(val));
+                }
+            }
+        }
+        "go" => {
+            for var in ["GOPATH", "GOMODCACHE", "GOCACHE"] {
+                if let Some(val) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+                    candidates.push(PathBuf::from(val));
+                }
+            }
+        }
+        _ => {}
+    }
+
+    let mut extra_rw_paths = Vec::new();
+    for p in candidates {
+        if let Ok(canon) = p.canonicalize()
+            && !extra_rw_paths.contains(&canon)
+        {
+            extra_rw_paths.push(canon);
+        }
+    }
 
     let rewritten_argv = if name == "agy" {
         inject_agy_no_server(command)
@@ -129,13 +154,16 @@ fn inject_agy_no_server(command: &[String]) -> Option<Vec<String>> {
 
     if command.len() >= 3 && command[1] == "-c" {
         let script = command[2].trim_start();
-        if !script.contains("--no-server")
-            && !script.contains("--server")
-            && (script == "agy" || script.starts_with("agy "))
+        let has_server_flag = script
+            .split_whitespace()
+            .any(|tok| tok == "--no-server" || tok == "--server");
+        if !has_server_flag
+            && let Some(first_word) = script.split_whitespace().next()
+            && basename(first_word) == "agy"
         {
-            let rest = script.strip_prefix("agy").unwrap_or("");
+            let rest = &script[first_word.len()..];
             let mut out = command.to_vec();
-            out[2] = format!("agy --no-server{rest}");
+            out[2] = format!("{first_word} --no-server{rest}");
             return Some(out);
         }
     }
@@ -163,6 +191,18 @@ mod tests {
         assert_eq!(
             prof2.rewritten_argv.expect("rewritten"),
             vec!["/bin/bash", "-c", "agy --no-server -p hello"]
+        );
+
+        let wrapped_abs = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "/usr/local/bin/agy\t-p hi".into(),
+        ];
+        let prof3 = resolve_for_command(&wrapped_abs, false);
+        assert_eq!(prof3.name, Some("agy"));
+        assert_eq!(
+            prof3.rewritten_argv.expect("rewritten"),
+            vec!["/bin/sh", "-c", "/usr/local/bin/agy --no-server\t-p hi"]
         );
     }
 

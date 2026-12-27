@@ -4,7 +4,9 @@ use crate::ui::theme::{Theme, resolve_theme};
 use crate::ui::tree::{TreeEntry, build_project_tree};
 use similar::{ChangeTag, TextDiff};
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 const MAX_PREVIEW_BYTES: u64 = 1024 * 1024;
@@ -25,8 +27,13 @@ pub struct RunMeta {
 /// Outcome returned when the user exits the TUI.
 #[derive(Debug)]
 pub enum TuiOutcome {
-    Apply(ChangeSet),
-    Rollback,
+    Apply {
+        changeset: ChangeSet,
+        exit_code: i32,
+    },
+    Rollback {
+        exit_code: i32,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -261,6 +268,8 @@ impl AppState {
             .map(|c| prev_sel.get(&c.rel_path).copied().unwrap_or(!c.is_ignored))
             .collect();
 
+        let had_visible_changes = self.changes.iter().any(|c| !c.is_ignored);
+
         self.changes = changeset.changes;
         self.selected = new_selected;
         self.meta.command_line = cmd_label;
@@ -272,7 +281,7 @@ impl AppState {
         let visible_changes = self.changes.iter().filter(|c| !c.is_ignored).count();
         let ignored_changes = self.ignored_count();
 
-        if visible_changes > 0 && self.meta.run_count == 1 {
+        if !had_visible_changes && visible_changes > 0 {
             self.sidebar_mode = SidebarMode::Changes;
         }
 
@@ -378,6 +387,25 @@ impl AppState {
         }
     }
 
+    pub fn max_diff_scroll(&self) -> u16 {
+        self.diff_line_count()
+            .saturating_sub(1)
+            .min(u16::MAX as usize) as u16
+    }
+
+    pub fn clamp_diff_scroll(&mut self) {
+        let max = self.max_diff_scroll();
+        if self.diff_scroll > max {
+            self.diff_scroll = max;
+        }
+    }
+
+    pub fn scroll_diff_by(&mut self, delta: i32) {
+        let cur = i32::from(self.diff_scroll);
+        let max = i32::from(self.max_diff_scroll());
+        self.diff_scroll = u16::try_from(cur.saturating_add(delta).clamp(0, max)).unwrap_or(0);
+    }
+
     /// Jumps to the next (`forward = true`) or previous (`forward = false`) `@@` hunk.
     pub fn jump_hunk(&mut self, forward: bool) {
         let cur = self.diff_scroll as usize;
@@ -467,30 +495,53 @@ impl AppState {
     }
 }
 
-fn build_unchanged_file_preview(target_dir: &Path, rel_path: &Path) -> CachedDiff {
-    let full = target_dir.join(rel_path);
-    let Ok(meta) = fs::symlink_metadata(&full) else {
-        return notice_diff("<unavailable>".into());
+fn read_bounded_preview_text(path: &Path) -> std::result::Result<String, String> {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return Err("<unavailable>".into());
     };
     if meta.file_type().is_symlink() {
-        let dst = fs::read_link(&full)
-            .map_or_else(|_| "<unreadable>".into(), |p| p.display().to_string());
-        return notice_diff(format!("Unchanged symlink -> {}", sanitize_inline(&dst)));
+        let dst =
+            fs::read_link(path).map_or_else(|_| "<unreadable>".into(), |p| p.display().to_string());
+        return Err(format!("symlink -> {}", sanitize_inline(&dst)));
     }
     if !meta.is_file() {
-        return notice_diff("<special file>".into());
+        return Err("<special file>".into());
     }
     if meta.len() > MAX_PREVIEW_BYTES {
-        return notice_diff(format!("<large file: {} bytes>", meta.len()));
+        return Err(format!("<large file: {} bytes>", meta.len()));
     }
-    let Ok(bytes) = fs::read(&full) else {
-        return notice_diff("<unreadable file>".into());
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return Err("<unreadable file>".into());
     };
-    if bytes.contains(&0) {
-        return notice_diff(format!("<binary file: {} bytes>", meta.len()));
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return Err("<special file>".into());
     }
-    let Ok(text) = String::from_utf8(bytes) else {
-        return notice_diff(format!("<binary file: {} bytes>", meta.len()));
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    if file
+        .take(MAX_PREVIEW_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return Err("<unreadable file>".into());
+    }
+    if bytes.len() as u64 > MAX_PREVIEW_BYTES {
+        return Err(format!("<large file: >{} bytes>", MAX_PREVIEW_BYTES));
+    }
+    if bytes.contains(&0) {
+        return Err(format!("<binary file: {} bytes>", bytes.len()));
+    }
+    String::from_utf8(bytes).map_err(|e| format!("<binary file: {} bytes>", e.as_bytes().len()))
+}
+
+fn build_unchanged_file_preview(target_dir: &Path, rel_path: &Path) -> CachedDiff {
+    let full = target_dir.join(rel_path);
+    let text = match read_bounded_preview_text(&full) {
+        Ok(t) => t,
+        Err(msg) => return notice_diff(msg),
     };
 
     let mut unified = Vec::new();
@@ -538,27 +589,10 @@ pub(crate) fn build_diff_preview(
     let upper_path = upper_dir.join(&change.rel_path);
 
     let read_side = |p: &Path| -> std::result::Result<String, String> {
-        let Ok(meta) = fs::symlink_metadata(p) else {
+        if fs::symlink_metadata(p).is_err() {
             return Ok(String::new());
-        };
-        if meta.file_type().is_symlink() {
-            let target = fs::read_link(p)
-                .map_or_else(|_| "<unreadable>".into(), |t| t.display().to_string());
-            return Err(format!("symlink -> {target}"));
         }
-        if !meta.is_file() {
-            return Err("<special file>".into());
-        }
-        if meta.len() > MAX_PREVIEW_BYTES {
-            return Err(format!("<large file: {} bytes>", meta.len()));
-        }
-        let Ok(bytes) = fs::read(p) else {
-            return Err("<unreadable file>".into());
-        };
-        if bytes.contains(&0) {
-            return Err(format!("<binary file: {} bytes>", meta.len()));
-        }
-        String::from_utf8(bytes).map_err(|_| format!("<binary file: {} bytes>", meta.len()))
+        read_bounded_preview_text(p)
     };
 
     let (old_res, new_res) = match change.kind {
@@ -580,7 +614,13 @@ pub(crate) fn build_diff_preview(
     let mut unified = Vec::new();
     let mut split = Vec::new();
     let rel_str = change.rel_path.display().to_string();
-    let mut raw_patch = format!("--- a/{rel_str}\n+++ b/{rel_str}\n");
+    let mut raw_patch = match change.kind {
+        ChangeKind::Added => format!("--- /dev/null\n+++ b/{rel_str}\n"),
+        ChangeKind::Deleted => format!("--- a/{rel_str}\n+++ /dev/null\n"),
+        ChangeKind::Modified | ChangeKind::TypeChanged => {
+            format!("--- a/{rel_str}\n+++ b/{rel_str}\n")
+        }
+    };
 
     for hunk in diff.unified_diff().context_radius(3).iter_hunks() {
         let hdr = hunk.header().to_string().trim_end().to_string();
@@ -614,12 +654,15 @@ pub(crate) fn build_diff_preview(
         };
 
         for ch in hunk.iter_changes() {
-            let text = sanitize_inline(ch.value().trim_end_matches(['\r', '\n']));
+            // Preserve exact original bytes (including tabs) in `raw_patch` so `git apply` works,
+            // while sanitizing control chars & tabs ONLY for terminal display lines.
+            let raw_line = ch.value().trim_end_matches(['\r', '\n']);
+            let text = sanitize_inline(raw_line);
             match ch.tag() {
                 ChangeTag::Equal => {
                     flush_pairs(&mut pending_del, &mut pending_ins, &mut split);
                     raw_patch.push(' ');
-                    raw_patch.push_str(&text);
+                    raw_patch.push_str(raw_line);
                     raw_patch.push('\n');
                     let old_ln = ch.old_index().map(|i| i + 1);
                     let new_ln = ch.new_index().map(|i| i + 1);
@@ -632,7 +675,7 @@ pub(crate) fn build_diff_preview(
                 }
                 ChangeTag::Delete => {
                     raw_patch.push('-');
-                    raw_patch.push_str(&text);
+                    raw_patch.push_str(raw_line);
                     raw_patch.push('\n');
                     let ln = ch.old_index().map_or(0, |i| i + 1);
                     unified.push(DiffLine::Removed(ln, text.clone()));
@@ -640,7 +683,7 @@ pub(crate) fn build_diff_preview(
                 }
                 ChangeTag::Insert => {
                     raw_patch.push('+');
-                    raw_patch.push_str(&text);
+                    raw_patch.push_str(raw_line);
                     raw_patch.push('\n');
                     let ln = ch.new_index().map_or(0, |i| i + 1);
                     unified.push(DiffLine::Added(ln, text.clone()));
