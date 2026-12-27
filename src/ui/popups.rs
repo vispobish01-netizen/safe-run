@@ -62,7 +62,7 @@ pub(crate) fn render_confirm_modal(frame: &mut Frame, area: Rect, app: &AppState
 
 pub(crate) fn render_audit_modal(frame: &mut Frame, area: Rect, app: &AppState) {
     let t = &app.theme;
-    let popup = centered_rect(68, 19, area);
+    let popup = centered_rect(82, 18, area);
     frame.render_widget(Clear, popup);
 
     let check_line = |ok: bool, warn: bool, name: &str, detail: &str| {
@@ -78,7 +78,7 @@ pub(crate) fn render_audit_modal(frame: &mut Frame, area: Rect, app: &AppState) 
                 format!("  {mark} "),
                 Style::default().fg(col).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(format!("{name:<22} "), Style::default().fg(t.cyan)),
+            Span::styled(format!("{name:<19} "), Style::default().fg(t.cyan)),
             Span::styled(detail.to_string(), Style::default().fg(t.fg)),
         ])
     };
@@ -95,10 +95,10 @@ pub(crate) fn render_audit_modal(frame: &mut Frame, area: Rect, app: &AppState) 
         .fold(0i64, |acc, c| acc.saturating_add(c.size_delta));
 
     let secrets_detail = if app.meta.masked_secrets.is_empty() {
-        "no host credential dirs found (or exposed via --allow-secrets)".to_string()
+        "None found (or exposed via --allow-secrets)".to_string()
     } else {
         format!(
-            "{} host credential path(s) kernel-masked read-only",
+            "{} host credential path(s) masked read-only",
             app.meta.masked_secrets.len()
         )
     };
@@ -112,13 +112,13 @@ pub(crate) fn render_audit_modal(frame: &mut Frame, area: Rect, app: &AppState) 
             true,
             false,
             "User+Mount+PID NS",
-            "Unprivileged UID map + CLONE_NEWPID (zero leaked child procs)",
+            "Identity UID map + CLONE_NEWPID (zero leaked procs)",
         ),
         check_line(
             true,
             false,
             "Self-OverlayFS",
-            "Direct mount over target_dir (blocks absolute-path bypass)",
+            "Mounted over target_dir (blocks abs-path bypass)",
         ),
         check_line(
             app.meta.landlock_enabled,
@@ -127,10 +127,10 @@ pub(crate) fn render_audit_modal(frame: &mut Frame, area: Rect, app: &AppState) 
             &if !app.meta.landlock_enabled {
                 "Disabled via --no-landlock".to_string()
             } else if app.meta.extra_rw_paths.is_empty() {
-                "Kernel write-jail active (target_dir + private /tmp only)".to_string()
+                "Write-jail active (target_dir + private /tmp)".to_string()
             } else {
                 format!(
-                    "Write-jail active (+{} --allow-write exception(s))",
+                    "Write-jail active (+{} --allow-write path(s))",
                     app.meta.extra_rw_paths.len()
                 )
             },
@@ -218,66 +218,68 @@ pub(crate) fn render_audit_modal(frame: &mut Frame, area: Rect, app: &AppState) 
 }
 
 pub(crate) fn render_help_modal(frame: &mut Frame, area: Rect, t: &Theme) {
-    let popup = centered_rect(72, 24, area);
+    let popup = centered_rect(80, 22, area);
     frame.render_widget(Clear, popup);
 
     let k = Style::default().fg(t.cyan).add_modifier(Modifier::BOLD);
     let g = Style::default().fg(t.green).add_modifier(Modifier::BOLD);
     let h = Style::default().fg(t.accent).add_modifier(Modifier::BOLD);
 
+    let key_row = |keys: &str, style: Style, desc: &str| {
+        Line::from(vec![
+            Span::styled(format!("  {keys:<18}  "), style),
+            Span::raw(desc.to_string()),
+        ])
+    };
+
     let rows = vec![
-        Line::from(Span::styled(" Sandbox Cockpit (Multi-Turn)", h)),
-        Line::from(vec![
-            Span::styled("  !                ", g),
-            Span::raw("Run command/agent in SAME sandbox (e.g. claude, cargo test)"),
-        ]),
-        Line::from(vec![
-            Span::styled("  $ / e            ", g),
-            Span::raw("Open sandbox shell ($) or edit selected file in $EDITOR (e)"),
-        ]),
-        Line::from(vec![
-            Span::styled("  f                ", k),
-            Span::raw("Toggle Changes (Risk Radar) / Full Project Tree"),
-        ]),
+        Line::from(Span::styled("  Sandbox Cockpit (Multi-Turn)", h)),
+        key_row(
+            "!",
+            g,
+            "Run command/agent in sandbox (e.g. agy, cargo test)",
+        ),
+        key_row(
+            "$ / e",
+            g,
+            "Open sandbox shell ($) or edit file in $EDITOR (e)",
+        ),
+        key_row("f", k, "Toggle Changes (Risk Radar) / Full Project Tree"),
         Line::raw(""),
-        Line::from(Span::styled(" Navigation & Diff", h)),
-        Line::from(vec![
-            Span::styled("  j / k / g / G    ", k),
-            Span::raw("Move cursor / top / bottom (or scroll focused diff)"),
-        ]),
-        Line::from(vec![
-            Span::styled("  Tab / h / l / 1-2", k),
-            Span::raw("Switch focus between Files and Diff pane"),
-        ]),
-        Line::from(vec![
-            Span::styled("  Ctrl+d / Ctrl+u  ", k),
-            Span::raw("Half-page scroll diff from any pane"),
-        ]),
-        Line::from(vec![
-            Span::styled("  ] / [            ", k),
-            Span::raw("Jump to next / previous @@ diff hunk"),
-        ]),
+        Line::from(Span::styled("  Navigation & Diff", h)),
+        key_row(
+            "j / k / g / G",
+            k,
+            "Move cursor / top / bottom (or scroll diff)",
+        ),
+        key_row(
+            "Tab / h / l / 1-2",
+            k,
+            "Switch focus between Files and Diff pane",
+        ),
+        key_row("Ctrl+d / Ctrl+u", k, "Half-page scroll diff from any pane"),
+        key_row("] / [", k, "Jump to next / previous @@ diff hunk"),
         Line::raw(""),
-        Line::from(Span::styled(" Selection, Risk & Tools", h)),
-        Line::from(vec![
-            Span::styled("  Space            ", k),
-            Span::raw("Toggle apply checkbox (or collapse/expand dir in Tree)"),
-        ]),
-        Line::from(vec![
-            Span::styled("  a / n / x        ", k),
-            Span::raw("Select all / none / drop all [HIGH] risk items"),
-        ]),
-        Line::from(vec![
-            Span::styled("  v / s / t / c    ", k),
-            Span::raw("Split diff / Sort / Cycle theme / OSC 52 copy"),
-        ]),
-        Line::from(vec![
-            Span::styled("  i / I / / / :    ", k),
-            Span::raw("Security Audit / Toggle ignored build files / Filter / Palette"),
-        ]),
+        Line::from(Span::styled("  Selection, Risk & Tools", h)),
+        key_row("Space", k, "Toggle apply checkbox (or fold dir in Tree)"),
+        key_row(
+            "a / n / x",
+            k,
+            "Select all / none / drop all [HIGH] risk items",
+        ),
+        key_row(
+            "v / s / t / c",
+            k,
+            "Split diff / Sort / Cycle theme / OSC 52 copy",
+        ),
+        key_row(
+            "i · I · / · :",
+            k,
+            "Audit · Ignored artifacts · Filter · Palette",
+        ),
         Line::raw(""),
         Line::from(vec![
-            Span::styled("  Enter / y        ", g),
+            Span::styled(format!("  {:<18}  ", "Enter / y"), g),
             Span::raw("Apply selected   │  "),
             Span::styled(
                 "q / Esc ",
@@ -290,7 +292,83 @@ pub(crate) fn render_help_modal(frame: &mut Frame, area: Rect, t: &Theme) {
     frame.render_widget(
         Paragraph::new(rows)
             .style(t.surface_style())
+            .wrap(Wrap { trim: false })
             .block(t.panel_surface(" Keyboard Shortcuts (? or Esc to close) ".into(), t.cyan)),
         popup,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diff::ChangeSet;
+    use crate::ui::state::RunMeta;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use std::path::PathBuf;
+
+    fn render_buffer_text(width: u16, height: u16, draw_fn: impl FnOnce(&mut Frame)) -> String {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal.draw(draw_fn).expect("draw");
+        let buf = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..height {
+            for x in 0..width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn help_and_audit_modals_fit_completely_without_clipping_at_84x26() {
+        let theme = Theme::midnight();
+        let help_txt = render_buffer_text(84, 26, |f| {
+            render_help_modal(f, f.area(), &theme);
+        });
+        assert!(
+            help_txt.contains("cargo test)"),
+            "help `!` row must not clip"
+        );
+        assert!(
+            help_txt.contains("$EDITOR (e)"),
+            "help `e` row must not clip"
+        );
+        assert!(
+            help_txt.contains("1-2   Switch focus"),
+            "key column must keep spacing before description"
+        );
+        assert!(
+            help_txt.contains("Palette"),
+            "help last tools row must not clip"
+        );
+        assert!(
+            help_txt.contains("Rollback all"),
+            "help footer row must fit"
+        );
+
+        let meta = RunMeta {
+            command_line: "cargo test".into(),
+            exit_code: 0,
+            elapsed_ms: 42,
+            run_count: 1,
+            network_isolated: true,
+            landlock_enabled: true,
+            masked_secrets: vec![PathBuf::from("/home/u/.ssh")],
+            extra_rw_paths: vec![],
+        };
+        let app = AppState::new(
+            PathBuf::from("/tmp/proj"),
+            meta,
+            ChangeSet::default(),
+            "midnight",
+        );
+        let audit_txt = render_buffer_text(84, 26, |f| {
+            render_audit_modal(f, f.area(), &app);
+        });
+        assert!(audit_txt.contains("zero leaked procs)"));
+        assert!(audit_txt.contains("Press i / Esc to close"));
+    }
 }
