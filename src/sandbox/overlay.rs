@@ -835,9 +835,15 @@ mod tests {
         );
     }
 
+    fn test_cache_dir() -> PathBuf {
+        let base = PathBuf::from(std::env::var("HOME").unwrap()).join(".cache");
+        fs::create_dir_all(&base).unwrap();
+        base
+    }
+
     #[test]
     fn landlock_blocks_writes_outside_target_dir() {
-        let base = PathBuf::from(std::env::var("HOME").unwrap()).join(".cache");
+        let base = test_cache_dir();
         let project = tempfile::Builder::new()
             .prefix("sr-proj-")
             .tempdir_in(&base)
@@ -881,7 +887,7 @@ mod tests {
 
     #[test]
     fn hide_secrets_masks_ssh_dir_and_netrc_file() {
-        let base = PathBuf::from(std::env::var("HOME").unwrap()).join(".cache");
+        let base = test_cache_dir();
         let fake_home = tempfile::Builder::new()
             .prefix("sr-home-")
             .tempdir_in(&base)
@@ -939,7 +945,7 @@ mod tests {
 
     #[test]
     fn landlock_allow_write_permits_only_listed_extra_path() {
-        let base = PathBuf::from(std::env::var("HOME").unwrap()).join(".cache");
+        let base = test_cache_dir();
         let project = tempfile::Builder::new()
             .prefix("sr-proj-")
             .tempdir_in(&base)
