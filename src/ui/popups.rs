@@ -1,4 +1,5 @@
 use crate::diff::{ChangeKind, RiskLevel};
+use crate::sandbox::landlock::LandlockEnforcement;
 use crate::ui::state::AppState;
 use crate::ui::theme::{Theme, centered_rect};
 use ratatui::Frame;
@@ -9,11 +10,12 @@ use ratatui::widgets::{Clear, Paragraph, Wrap};
 
 pub(crate) fn render_confirm_modal(frame: &mut Frame, area: Rect, app: &AppState) {
     let t = &app.theme;
-    let (total, deletions, high_risk) = app.selected_risk_summary();
-    let popup = centered_rect(56, 10, area);
+    let (total, deletions, high_risk, deferred_exec) = app.selected_risk_summary();
+    let popup_h = if deferred_exec > 0 { 11 } else { 10 };
+    let popup = centered_rect(56, popup_h, area);
     frame.render_widget(Clear, popup);
 
-    let lines = vec![
+    let mut lines = vec![
         Line::raw(""),
         Line::from(vec![
             Span::styled("  Selected changes : ", Style::default().fg(t.dim)),
@@ -36,20 +38,29 @@ pub(crate) fn render_confirm_modal(frame: &mut Frame, area: Rect, app: &AppState
                 Style::default().fg(t.red).add_modifier(Modifier::BOLD),
             ),
         ]),
-        Line::raw(""),
-        Line::from(vec![
-            Span::raw("  "),
-            Span::styled(
-                "[y / Enter] Confirm Apply",
-                Style::default().fg(t.green).add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("    "),
-            Span::styled(
-                "[n / Esc] Back",
-                Style::default().fg(t.yellow).add_modifier(Modifier::BOLD),
-            ),
-        ]),
     ];
+    if deferred_exec > 0 {
+        lines.push(Line::from(vec![
+            Span::styled("  Deferred exec    : ", Style::default().fg(t.dim)),
+            Span::styled(
+                format!("{deferred_exec}"),
+                Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+            ),
+        ]));
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::from(vec![
+        Span::raw("  "),
+        Span::styled(
+            "[y / Enter] Confirm Apply",
+            Style::default().fg(t.green).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("    "),
+        Span::styled(
+            "[n / Esc] Back",
+            Style::default().fg(t.yellow).add_modifier(Modifier::BOLD),
+        ),
+    ]));
 
     frame.render_widget(
         Paragraph::new(lines)
@@ -102,7 +113,7 @@ pub(crate) fn render_confirm_rollback_modal(frame: &mut Frame, area: Rect, app: 
 
 pub(crate) fn render_audit_modal(frame: &mut Frame, area: Rect, app: &AppState) {
     let t = &app.theme;
-    let popup = centered_rect(82, 18, area);
+    let popup = centered_rect(82, 21, area);
     frame.render_widget(Clear, popup);
 
     let check_line = |ok: bool, warn: bool, name: &str, detail: &str| {
@@ -143,6 +154,46 @@ pub(crate) fn render_audit_modal(frame: &mut Frame, area: Rect, app: &AppState) 
         )
     };
 
+    let (ll_ok, ll_warn, ll_detail) = match app.meta.landlock {
+        LandlockEnforcement::FullyEnforced { kernel_abi } => (
+            true,
+            false,
+            if app.meta.extra_rw_paths.is_empty() {
+                format!("ABI v{kernel_abi} active (target_dir + private /tmp)")
+            } else {
+                format!(
+                    "ABI v{kernel_abi} active (+{} --allow-write path(s))",
+                    app.meta.extra_rw_paths.len()
+                )
+            },
+        ),
+        LandlockEnforcement::PartiallyEnforced {
+            kernel_abi,
+            missing,
+        } => (
+            false,
+            true,
+            format!("ABI v{kernel_abi} partial (missing: {missing})"),
+        ),
+        LandlockEnforcement::NotEnforced => (false, false, "Not enforced by kernel".to_string()),
+        LandlockEnforcement::Disabled => (false, true, "Disabled via --no-landlock".to_string()),
+    };
+
+    let ipc_detail = format!(
+        "{} runtime dir / system socket(s) masked",
+        app.meta.ipc_masked
+    );
+    let home_detail = if app.meta.home_isolated {
+        "tmpfs over $HOME (only project/allowed paths visible)"
+    } else {
+        "Host $HOME readable (pass --isolate-home or --strict)"
+    };
+    let tiocsti_detail = if app.meta.tiocsti_guarded {
+        "seccomp-bpf blocking TIOCSTI / TIOCLINUX"
+    } else {
+        "Unsupported arch (relying on kernel legacy_tiocsti=0)"
+    };
+
     let mut lines = vec![
         Line::styled(
             "  KERNEL ISOLATION SHIELDS",
@@ -160,21 +211,7 @@ pub(crate) fn render_audit_modal(frame: &mut Frame, area: Rect, app: &AppState) 
             "Self-OverlayFS",
             "Mounted over target_dir (blocks abs-path bypass)",
         ),
-        check_line(
-            app.meta.landlock_enabled,
-            true,
-            "Landlock LSM",
-            &if !app.meta.landlock_enabled {
-                "Disabled via --no-landlock".to_string()
-            } else if app.meta.extra_rw_paths.is_empty() {
-                "Write-jail active (target_dir + private /tmp)".to_string()
-            } else {
-                format!(
-                    "Write-jail active (+{} --allow-write path(s))",
-                    app.meta.extra_rw_paths.len()
-                )
-            },
-        ),
+        check_line(ll_ok, ll_warn, "Landlock LSM", &ll_detail),
         check_line(
             app.meta.network_isolated,
             true,
@@ -184,6 +221,14 @@ pub(crate) fn render_audit_modal(frame: &mut Frame, area: Rect, app: &AppState) 
             } else {
                 "Host network enabled (pass --no-net to isolate)"
             },
+        ),
+        check_line(app.meta.ipc_masked > 0, true, "IPC & Sockets", &ipc_detail),
+        check_line(app.meta.home_isolated, true, "Home Isolation", home_detail),
+        check_line(
+            app.meta.tiocsti_guarded,
+            true,
+            "TIOCSTI Guard",
+            tiocsti_detail,
         ),
         check_line(
             !app.meta.masked_secrets.is_empty(),
@@ -240,7 +285,7 @@ pub(crate) fn render_audit_modal(frame: &mut Frame, area: Rect, app: &AppState) 
             String::new()
         };
         lines.insert(
-            6,
+            9,
             Line::styled(
                 format!("    masked: {}{suffix}", preview.join(", ")),
                 Style::default().fg(t.dim),
@@ -395,7 +440,10 @@ mod tests {
             elapsed_ms: 42,
             run_count: 1,
             network_isolated: true,
-            landlock_enabled: true,
+            landlock: LandlockEnforcement::FullyEnforced { kernel_abi: 6 },
+            home_isolated: true,
+            ipc_masked: 3,
+            tiocsti_guarded: true,
             masked_secrets: vec![PathBuf::from("/home/u/.ssh")],
             extra_rw_paths: vec![],
         };

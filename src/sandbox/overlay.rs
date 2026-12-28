@@ -1,6 +1,7 @@
 use crate::error::{Result, SafeRunError};
-use crate::sandbox::landlock::enforce_confinement;
+use crate::sandbox::landlock::{LandlockEnforcement, enforce_confinement, probe_enforcement};
 use crate::sandbox::profile::resolve_for_command;
+use crate::sandbox::seccomp;
 use crate::sandbox::{
     ExecOutcome, SandboxConfig, SandboxSession, SessionGuard, remove_dir_all_force,
 };
@@ -68,6 +69,16 @@ const SECRET_DIRS: &[&str] = &[
 
 const SECRET_FILES: &[&str] = &[".netrc", ".git-credentials", ".npmrc", ".pypirc"];
 
+const SYSTEM_IPC_DIRS: &[&str] = &["/run/dbus", "/run/libvirt"];
+
+const SYSTEM_IPC_SOCKETS: &[&str] = &[
+    "/var/run/docker.sock",
+    "/run/docker.sock",
+    "/run/podman/podman.sock",
+    "/run/containerd/containerd.sock",
+    "/run/dbus/system_bus_socket",
+];
+
 #[derive(Debug, Clone)]
 struct SecretMask {
     host_path: PathBuf,
@@ -85,37 +96,64 @@ pub struct OverlaySession {
     upper_dir: PathBuf,
     work_dir: PathBuf,
     sandbox_tmp: PathBuf,
+    home_stage: PathBuf,
     empty_dir: PathBuf,
     empty_file: PathBuf,
     secret_masks: Vec<SecretMask>,
+    ipc_masks: Vec<SecretMask>,
+    runtime_dirs: Vec<PathBuf>,
     masked_paths: Vec<PathBuf>,
+    landlock_status: LandlockEnforcement,
     _session: SessionGuard,
 }
 
 impl OverlaySession {
     pub fn create(config: SandboxConfig) -> Result<Self> {
-        let session_dir = create_session_dir(&config.target_dir)?;
+        let landlock_status = probe_enforcement(config.enable_landlock, config.disable_network);
+        if config.enable_landlock {
+            if landlock_status == LandlockEnforcement::NotEnforced {
+                return Err(SafeRunError::SandboxSetup(
+                    "Landlock LSM is not supported or not enabled on this kernel (pass --no-landlock to run without write confinement)"
+                        .into(),
+                ));
+            }
+            if config.strict
+                && let LandlockEnforcement::PartiallyEnforced { kernel_abi, .. } = landlock_status
+                && kernel_abi < 3
+            {
+                return Err(SafeRunError::SandboxSetup(format!(
+                    "--strict requires Landlock ABI >= v3 (Linux >= 6.2); kernel reports v{kernel_abi} (pass --no-landlock to override)"
+                )));
+            }
+        }
+
+        let session_dir = create_session_dir(&config.target_dir, config.isolate_home)?;
         let session_guard = SessionGuard::new(session_dir.clone());
         let upper_dir = session_dir.join("upper");
         let work_dir = session_dir.join("work");
         let sandbox_tmp = session_dir.join("tmp");
+        let home_stage = session_dir.join("home_stage");
         fs::create_dir(&upper_dir)?;
         fs::create_dir(&work_dir)?;
         fs::create_dir(&sandbox_tmp)?;
+        if config.isolate_home {
+            fs::create_dir(&home_stage)?;
+        }
 
         let secret_masks = if config.hide_secrets {
             discover_host_secrets(&config.target_dir)
         } else {
             Vec::new()
         };
+        let ipc_masks = discover_system_ipc_masks(&config);
+        let runtime_dirs = discover_runtime_dirs(&config);
+
         let empty_dir = session_dir.join("empty_dir");
         let empty_file = session_dir.join("empty_file");
-        if !secret_masks.is_empty() {
-            fs::create_dir(&empty_dir)?;
-            fs::set_permissions(&empty_dir, fs::Permissions::from_mode(0o500))?;
-            fs::write(&empty_file, b"")?;
-            fs::set_permissions(&empty_file, fs::Permissions::from_mode(0o400))?;
-        }
+        fs::create_dir(&empty_dir)?;
+        fs::set_permissions(&empty_dir, fs::Permissions::from_mode(0o500))?;
+        fs::write(&empty_file, b"")?;
+        fs::set_permissions(&empty_file, fs::Permissions::from_mode(0o400))?;
 
         let masked_paths = secret_masks.iter().map(|m| m.host_path.clone()).collect();
 
@@ -124,10 +162,14 @@ impl OverlaySession {
             upper_dir,
             work_dir,
             sandbox_tmp,
+            home_stage,
             empty_dir,
             empty_file,
             secret_masks,
+            ipc_masks,
+            runtime_dirs,
             masked_paths,
+            landlock_status,
             _session: session_guard,
         })
     }
@@ -261,6 +303,10 @@ impl OverlaySession {
         mount::<str, str, str, str>(None, "/", None, MsFlags::MS_REC | MsFlags::MS_PRIVATE, None)
             .map_err(|e| format!("mount --make-rprivate / failed: {e}"))?;
 
+        if self.config.isolate_home {
+            self.isolate_home_dir(spec.effective_rw_paths)?;
+        }
+
         mount(
             Some("overlay"),
             &self.config.target_dir,
@@ -271,6 +317,11 @@ impl OverlaySession {
         .map_err(|e| format_overlay_mount_error(&self.config.target_dir, e))?;
 
         for mask in &self.secret_masks {
+            // When `--isolate-home` is active, masked secrets are already absent
+            // unless an ancestor directory was explicitly exposed.
+            if fs::symlink_metadata(&mask.host_path).is_err() {
+                continue;
+            }
             let stub = if mask.is_dir {
                 &self.empty_dir
             } else {
@@ -291,6 +342,25 @@ impl OverlaySession {
             })?;
         }
 
+        for mask in &self.ipc_masks {
+            if fs::symlink_metadata(&mask.host_path).is_err() {
+                continue;
+            }
+            let stub = if mask.is_dir {
+                &self.empty_dir
+            } else {
+                &self.empty_file
+            };
+            mount::<Path, Path, str, str>(
+                Some(stub),
+                &mask.host_path,
+                None,
+                MsFlags::MS_BIND,
+                None,
+            )
+            .map_err(|e| format!("failed to mask IPC path {}: {e}", mask.host_path.display()))?;
+        }
+
         if spec.isolate_tmp && Path::new("/tmp").is_dir() {
             mount::<Path, str, str, str>(
                 Some(&self.sandbox_tmp),
@@ -302,8 +372,114 @@ impl OverlaySession {
             .map_err(|e| format!("private /tmp bind mount failed: {e}"))?;
         }
 
+        // Mask runtime directories LAST because `session_dir` itself may live under
+        // `$XDG_RUNTIME_DIR`. Existing mounts retain their kernel dentries/superblocks.
+        for rdir in &self.runtime_dirs {
+            if !rdir.is_dir() {
+                continue;
+            }
+            let res = mount::<str, Path, str, str>(
+                Some("tmpfs"),
+                rdir,
+                Some("tmpfs"),
+                MsFlags::MS_RDONLY | MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
+                Some("size=64k,mode=0500"),
+            );
+            if let Err(nix::errno::Errno::EPERM) = res {
+                mount::<Path, Path, str, str>(
+                    Some(&self.empty_dir),
+                    rdir,
+                    None,
+                    MsFlags::MS_BIND,
+                    None,
+                )
+                .map_err(|e| format!("failed to mask runtime dir {}: {e}", rdir.display()))?;
+            } else {
+                res.map_err(|e| format!("failed to mask runtime dir {}: {e}", rdir.display()))?;
+            }
+        }
+
         chdir(&self.config.target_dir)
             .map_err(|e| format!("chdir({}) failed: {e}", self.config.target_dir.display()))?;
+
+        Ok(())
+    }
+
+    fn isolate_home_dir(&self, effective_rw_paths: &[PathBuf]) -> std::result::Result<(), String> {
+        let Some(raw_home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) else {
+            return Ok(());
+        };
+        let home = PathBuf::from(raw_home)
+            .canonicalize()
+            .unwrap_or_else(|_| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()));
+        if home == Path::new("/") || !home.is_dir() || self.config.target_dir == home {
+            return Ok(());
+        }
+
+        mount::<str, Path, str, str>(
+            Some("tmpfs"),
+            &self.home_stage,
+            Some("tmpfs"),
+            MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+            Some("size=4m,mode=0755"),
+        )
+        .map_err(|e| format!("isolate-home tmpfs mount failed: {e}"))?;
+
+        let mut exposed: Vec<PathBuf> = Vec::new();
+        for p in std::iter::once(&self.config.target_dir)
+            .chain(effective_rw_paths.iter())
+            .chain(self.config.extra_ro_paths.iter())
+        {
+            if p.starts_with(&home) && p != &home && fs::symlink_metadata(p).is_ok() {
+                exposed.push(p.clone());
+            }
+        }
+        exposed.sort_by(|a, b| {
+            a.components()
+                .count()
+                .cmp(&b.components().count())
+                .then(a.cmp(b))
+        });
+
+        let mut mounted_dirs: Vec<PathBuf> = Vec::new();
+        for p in exposed {
+            if mounted_dirs.iter().any(|d| p.starts_with(d)) {
+                continue;
+            }
+            let Ok(rel) = p.strip_prefix(&home) else {
+                continue;
+            };
+            let staged = self.home_stage.join(rel);
+            let meta = fs::symlink_metadata(&p)
+                .map_err(|e| format!("isolate-home stat {} failed: {e}", p.display()))?;
+            let is_dir = p.is_dir() && !meta.file_type().is_symlink();
+            if is_dir {
+                fs::create_dir_all(&staged)
+                    .map_err(|e| format!("isolate-home mkdir {} failed: {e}", staged.display()))?;
+                mount::<Path, Path, str, str>(
+                    Some(&p),
+                    &staged,
+                    None,
+                    MsFlags::MS_BIND | MsFlags::MS_REC,
+                    None,
+                )
+                .map_err(|e| format!("isolate-home bind {} failed: {e}", p.display()))?;
+                mounted_dirs.push(p);
+            } else if meta.is_file() {
+                if let Some(parent) = staged.parent() {
+                    fs::create_dir_all(parent).map_err(|e| {
+                        format!("isolate-home mkdir {} failed: {e}", parent.display())
+                    })?;
+                }
+                fs::write(&staged, b"")
+                    .map_err(|e| format!("isolate-home create {} failed: {e}", staged.display()))?;
+                mount::<Path, Path, str, str>(Some(&p), &staged, None, MsFlags::MS_BIND, None)
+                    .map_err(|e| format!("isolate-home bind {} failed: {e}", p.display()))?;
+            }
+        }
+
+        mount::<Path, Path, str, str>(Some(&self.home_stage), &home, None, MsFlags::MS_MOVE, None)
+            .map_err(|e| format!("isolate-home MS_MOVE onto {} failed: {e}", home.display()))?;
 
         Ok(())
     }
@@ -376,13 +552,32 @@ impl OverlaySession {
             let _ = signal(Signal::SIGHUP, SigHandler::SigDfl);
         }
 
+        // Close inherited descriptors (> 2) so open parent write handles cannot bypass Landlock.
+        close_inherited_fds(err_write_fd.as_raw_fd());
+
+        // SAFETY: Single-threaded child process immediately prior to `execvp`.
+        unsafe {
+            std::env::remove_var("DBUS_SESSION_BUS_ADDRESS");
+            if self.config.hide_secrets {
+                std::env::remove_var("SSH_AUTH_SOCK");
+                std::env::remove_var("GPG_AGENT_INFO");
+            }
+        }
+
         if self.config.enable_landlock
-            && let Err(msg) = enforce_confinement(&self.config.target_dir, spec.effective_rw_paths)
+            && let Err(msg) = enforce_confinement(
+                &self.config.target_dir,
+                spec.effective_rw_paths,
+                self.config.disable_network,
+            )
         {
             write_child_error(&err_write_fd, &msg);
             // SAFETY: Immediate child exit after confinement setup failure.
             unsafe { libc::_exit(126) };
         }
+
+        // Best-effort seccomp-BPF filter blocking legacy `TIOCSTI`/`TIOCLINUX` injection.
+        let _ = seccomp::block_tiocsti();
 
         match execvp(&spec.c_args[0], spec.c_args) {
             Ok(infallible) => match infallible {},
@@ -405,6 +600,14 @@ impl SandboxSession for OverlaySession {
 
     fn masked_secrets(&self) -> &[PathBuf] {
         &self.masked_paths
+    }
+
+    fn landlock_status(&self) -> LandlockEnforcement {
+        self.landlock_status
+    }
+
+    fn ipc_masked_count(&self) -> usize {
+        self.ipc_masks.len() + self.runtime_dirs.len()
     }
 
     fn exec(&mut self, command: &[String]) -> Result<ExecOutcome> {
@@ -446,7 +649,12 @@ impl SandboxSession for OverlaySession {
         let uid_map = format!("{uid} {uid} 1\n");
         let gid_map = format!("{gid} {gid} 1\n");
         let isolate_tmp = !self.config.target_dir.starts_with("/tmp")
-            && !effective_rw_paths.iter().any(|p| p.starts_with("/tmp"));
+            && !effective_rw_paths.iter().any(|p| p.starts_with("/tmp"))
+            && !self
+                .config
+                .extra_ro_paths
+                .iter()
+                .any(|p| p.starts_with("/tmp"));
 
         let (err_read_fd, err_write_fd) = pipe2(OFlag::O_CLOEXEC)
             .map_err(|e| SafeRunError::SandboxSetup(format!("pipe2 failed: {e}")))?;
@@ -599,12 +807,16 @@ fn is_noexec_mount(dir: &Path) -> bool {
     }
 }
 
-fn create_session_dir(target_dir: &Path) -> Result<PathBuf> {
+fn create_session_dir(target_dir: &Path, isolate_home: bool) -> Result<PathBuf> {
     let mut candidates = Vec::new();
     let explicit_tmp = std::env::var_os("SAFE_RUN_TMPDIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
     let has_explicit = explicit_tmp.is_some();
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| {
+        let p = PathBuf::from(h);
+        p.canonicalize().unwrap_or(p)
+    });
 
     let raw_candidates = [
         explicit_tmp,
@@ -612,17 +824,28 @@ fn create_session_dir(target_dir: &Path) -> Result<PathBuf> {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from),
         Some(std::env::temp_dir()),
-        std::env::var_os("HOME")
-            .filter(|v| !v.is_empty())
-            .map(|h| PathBuf::from(h).join(".cache")),
+        if isolate_home {
+            None
+        } else {
+            home.as_ref().map(|h| h.join(".cache"))
+        },
     ];
 
-    for dir in raw_candidates.into_iter().flatten() {
+    for (idx, dir) in raw_candidates.into_iter().enumerate() {
+        let Some(dir) = dir else {
+            continue;
+        };
         if let Ok(canon) = dir.canonicalize()
             && canon.is_dir()
             && !canon.starts_with(target_dir)
             && !candidates.contains(&canon)
         {
+            if isolate_home
+                && !(has_explicit && idx == 0)
+                && home.as_ref().is_some_and(|h| canon.starts_with(h))
+            {
+                continue;
+            }
             candidates.push(canon);
         }
     }
@@ -648,7 +871,15 @@ fn create_session_dir(target_dir: &Path) -> Result<PathBuf> {
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(&base)
         {
-            return Ok(tmp.keep());
+            let kept = tmp.keep();
+            if isolate_home && home.as_ref().is_some_and(|h| kept.starts_with(h)) {
+                let _ = remove_dir_all_force(&kept);
+                return Err(SafeRunError::SandboxSetup(
+                    "cannot use --isolate-home when scratch directory is inside $HOME; set `SAFE_RUN_TMPDIR` to a path outside $HOME (e.g. /tmp)"
+                        .into(),
+                ));
+            }
+            return Ok(kept);
         }
     }
 
@@ -656,6 +887,114 @@ fn create_session_dir(target_dir: &Path) -> Result<PathBuf> {
         "could not create sandbox session directory outside {} (set `SAFE_RUN_TMPDIR` to a writable directory with free space)",
         target_dir.display()
     )))
+}
+
+fn overlaps_any(path: &Path, config: &SandboxConfig) -> bool {
+    std::iter::once(&config.target_dir)
+        .chain(config.extra_rw_paths.iter())
+        .chain(config.extra_ro_paths.iter())
+        .any(|p| p.starts_with(path) || path.starts_with(p))
+}
+
+fn discover_system_ipc_masks(config: &SandboxConfig) -> Vec<SecretMask> {
+    let mut masks = Vec::new();
+    let mut seen = Vec::new();
+
+    for raw in SYSTEM_IPC_DIRS {
+        let p = PathBuf::from(raw);
+        let canon = p.canonicalize().unwrap_or(p);
+        if let Ok(meta) = fs::symlink_metadata(&canon)
+            && meta.is_dir()
+            && !overlaps_any(&canon, config)
+            && !seen.contains(&canon)
+        {
+            seen.push(canon.clone());
+            masks.push(SecretMask {
+                host_path: canon,
+                is_dir: true,
+            });
+        }
+    }
+
+    let mut sock_candidates: Vec<PathBuf> = SYSTEM_IPC_SOCKETS.iter().map(PathBuf::from).collect();
+    if config.hide_secrets
+        && let Some(ssh_sock) = std::env::var_os("SSH_AUTH_SOCK").filter(|v| !v.is_empty())
+    {
+        sock_candidates.push(PathBuf::from(ssh_sock));
+    }
+
+    for p in sock_candidates {
+        let canon = p.canonicalize().unwrap_or(p);
+        if let Ok(meta) = fs::symlink_metadata(&canon)
+            && !meta.is_dir()
+            && !overlaps_any(&canon, config)
+            && !seen.contains(&canon)
+        {
+            seen.push(canon.clone());
+            masks.push(SecretMask {
+                host_path: canon,
+                is_dir: false,
+            });
+        }
+    }
+
+    masks
+}
+
+fn discover_runtime_dirs(config: &SandboxConfig) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut candidates = Vec::new();
+    if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        candidates.push(PathBuf::from(xdg));
+    }
+    candidates.push(PathBuf::from(format!("/run/user/{}", getuid().as_raw())));
+
+    for p in candidates {
+        if let Ok(canon) = p.canonicalize()
+            && canon.is_dir()
+            && !overlaps_any(&canon, config)
+            && !dirs.contains(&canon)
+        {
+            dirs.push(canon);
+        }
+    }
+    dirs
+}
+
+fn close_inherited_fds(keep_fd: i32) {
+    let rc1 = if keep_fd > 3 {
+        // SAFETY: `close_range` closes only descriptors strictly above `2` and below `keep_fd`.
+        // Runs in the single-threaded child process immediately before `execvp`.
+        unsafe { libc::syscall(libc::SYS_close_range, 3u32, (keep_fd - 1) as u32, 0u32) }
+    } else {
+        0
+    };
+    let start_hi = if keep_fd >= 3 {
+        (keep_fd + 1) as u32
+    } else {
+        3u32
+    };
+    // SAFETY: Closing remaining descriptors above `keep_fd` in single-threaded child.
+    let rc2 = unsafe { libc::syscall(libc::SYS_close_range, start_hi, u32::MAX, 0u32) };
+
+    if rc1 == 0 && rc2 == 0 {
+        return;
+    }
+
+    // Fallback for kernels older than Linux 5.9 (no `close_range`).
+    if let Ok(entries) = fs::read_dir("/proc/self/fd") {
+        let fds: Vec<i32> = entries
+            .flatten()
+            .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
+            .filter(|&fd| fd > 2 && fd != keep_fd)
+            .collect();
+        for fd in fds {
+            // SAFETY: Valid inherited open descriptor strictly above stdio and not `keep_fd`.
+            unsafe {
+                libc::close(fd);
+            }
+        }
+    }
 }
 
 fn discover_host_secrets(target_dir: &Path) -> Vec<SecretMask> {
@@ -760,7 +1099,9 @@ mod tests {
             disable_network: true,
             enable_landlock: true,
             hide_secrets: false,
+            isolate_home: false,
             extra_rw_paths: vec![],
+            extra_ro_paths: vec![],
             strict: false,
         })
         .expect("create session");
@@ -801,7 +1142,9 @@ mod tests {
             disable_network: true,
             enable_landlock: true,
             hide_secrets: false,
+            isolate_home: false,
             extra_rw_paths: vec![],
+            extra_ro_paths: vec![],
             strict: false,
         })
         .unwrap();
@@ -861,7 +1204,9 @@ mod tests {
             disable_network: true,
             enable_landlock: true,
             hide_secrets: false,
+            isolate_home: false,
             extra_rw_paths: vec![],
+            extra_ro_paths: vec![],
             strict: false,
         })
         .unwrap();
@@ -912,7 +1257,9 @@ mod tests {
             disable_network: true,
             enable_landlock: true,
             hide_secrets: true,
+            isolate_home: false,
             extra_rw_paths: vec![],
+            extra_ro_paths: vec![],
             strict: false,
         })
         .unwrap();
@@ -968,7 +1315,9 @@ mod tests {
             disable_network: true,
             enable_landlock: true,
             hide_secrets: false,
+            isolate_home: false,
             extra_rw_paths: vec![allowed_path],
+            extra_ro_paths: vec![],
             strict: false,
         })
         .unwrap();
@@ -997,7 +1346,9 @@ mod tests {
             disable_network: true,
             enable_landlock: true,
             hide_secrets: false,
+            isolate_home: false,
             extra_rw_paths: vec![],
+            extra_ro_paths: vec![],
             strict: false,
         })
         .unwrap();
@@ -1024,7 +1375,9 @@ mod tests {
             disable_network: true,
             enable_landlock: true,
             hide_secrets: false,
+            isolate_home: false,
             extra_rw_paths: vec![],
+            extra_ro_paths: vec![],
             strict: false,
         })
         .unwrap();
@@ -1065,7 +1418,9 @@ mod tests {
             disable_network: true,
             enable_landlock: true,
             hide_secrets: false,
+            isolate_home: false,
             extra_rw_paths: vec![],
+            extra_ro_paths: vec![],
             strict: false,
         })
         .unwrap();

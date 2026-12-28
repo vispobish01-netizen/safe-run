@@ -354,7 +354,9 @@ mod tests {
             disable_network: true,
             enable_landlock: false,
             hide_secrets: false,
+            isolate_home: false,
             extra_rw_paths: vec![],
+            extra_ro_paths: vec![],
             strict: false,
         })
         .unwrap();
@@ -397,7 +399,9 @@ mod tests {
             disable_network: true,
             enable_landlock: false,
             hide_secrets: false,
+            isolate_home: false,
             extra_rw_paths: vec![],
+            extra_ro_paths: vec![],
             strict: false,
         })
         .unwrap();
@@ -455,7 +459,9 @@ mod tests {
             disable_network: true,
             enable_landlock: false,
             hide_secrets: false,
+            isolate_home: false,
             extra_rw_paths: vec![],
+            extra_ro_paths: vec![],
             strict: false,
         })
         .unwrap();
@@ -509,6 +515,7 @@ mod tests {
                 kind: ChangeKind::Added,
                 is_dir: false,
                 is_ignored: false,
+                is_deferred_exec: false,
                 risk: crate::diff::RiskLevel::High,
                 risk_reason: "symlink",
                 lines_added: 1,
@@ -534,6 +541,7 @@ mod tests {
                 kind: ChangeKind::Added,
                 is_dir: false,
                 is_ignored: false,
+                is_deferred_exec: false,
                 risk: crate::diff::RiskLevel::Low,
                 risk_reason: "new entry",
                 lines_added: 1,
@@ -550,6 +558,7 @@ mod tests {
                     kind: ChangeKind::TypeChanged,
                     is_dir: true,
                     is_ignored: false,
+                    is_deferred_exec: false,
                     risk: crate::diff::RiskLevel::High,
                     risk_reason: "type replaced",
                     lines_added: 0,
@@ -561,6 +570,7 @@ mod tests {
                     kind: ChangeKind::Added,
                     is_dir: false,
                     is_ignored: false,
+                    is_deferred_exec: false,
                     risk: crate::diff::RiskLevel::Low,
                     risk_reason: "new entry",
                     lines_added: 1,

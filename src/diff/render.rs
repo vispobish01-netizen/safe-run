@@ -57,9 +57,13 @@ pub fn print_summary(changeset: &ChangeSet) {
     for change in &visible {
         let suffix = if change.is_dir { "/" } else { "" };
         let clean_path = sanitize_display(&change.rel_path);
-        let risk_badge = match change.risk {
-            RiskLevel::High => format!(" {}", "[HIGH]".red().bold()),
-            RiskLevel::Medium | RiskLevel::Low => String::new(),
+        let risk_badge = if change.is_deferred_exec {
+            format!(" {}", "[EXEC]".magenta().bold())
+        } else {
+            match change.risk {
+                RiskLevel::High => format!(" {}", "[HIGH]".red().bold()),
+                RiskLevel::Medium | RiskLevel::Low => String::new(),
+            }
         };
         let res = match change.kind {
             ChangeKind::Added => writeln!(

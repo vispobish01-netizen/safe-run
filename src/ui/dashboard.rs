@@ -1,4 +1,5 @@
 use crate::diff::{ChangeKind, RiskLevel};
+use crate::sandbox::landlock::LandlockEnforcement;
 use crate::ui::highlight::highlight_line;
 use crate::ui::popups;
 use crate::ui::state::{
@@ -80,7 +81,7 @@ pub(crate) fn render(frame: &mut Frame, app: &AppState) {
 fn render_header(frame: &mut Frame, area: Rect, app: &AppState) {
     let t = &app.theme;
     let (added, modified, deleted) = count_kinds(app);
-    let (sel_total, _, sel_high) = app.selected_risk_summary();
+    let (sel_total, _, sel_high, _) = app.selected_risk_summary();
 
     let exit_badge = if app.meta.run_count == 0 {
         Span::styled(
@@ -130,8 +131,32 @@ fn render_header(frame: &mut Frame, area: Rect, app: &AppState) {
         Span::raw(" "),
     ];
 
-    if app.meta.landlock_enabled {
-        spans.push(Span::styled("[LANDLOCK]", Style::default().fg(t.green)));
+    match app.meta.landlock {
+        LandlockEnforcement::FullyEnforced { kernel_abi } => {
+            spans.push(Span::styled(
+                format!("[LANDLOCK:v{kernel_abi}]"),
+                Style::default().fg(t.green),
+            ));
+            spans.push(Span::raw(" "));
+        }
+        LandlockEnforcement::PartiallyEnforced { kernel_abi, .. } => {
+            spans.push(Span::styled(
+                format!("[LANDLOCK:v{kernel_abi}*]"),
+                Style::default().fg(t.yellow),
+            ));
+            spans.push(Span::raw(" "));
+        }
+        LandlockEnforcement::NotEnforced => {
+            spans.push(Span::styled(
+                "[LANDLOCK:OFF]",
+                Style::default().fg(t.red).add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::raw(" "));
+        }
+        LandlockEnforcement::Disabled => {}
+    }
+    if app.meta.home_isolated {
+        spans.push(Span::styled("[HOME-ISO]", Style::default().fg(t.accent)));
         spans.push(Span::raw(" "));
     }
     if app.meta.network_isolated {
@@ -325,13 +350,20 @@ fn render_changes_list(frame: &mut Frame, area: Rect, app: &AppState) {
                 ChangeKind::TypeChanged => ("!", t.accent),
             };
 
-            let risk_span = match ch.risk {
-                RiskLevel::High => Span::styled(
-                    "HIGH ",
-                    Style::default().fg(t.red).add_modifier(Modifier::BOLD),
-                ),
-                RiskLevel::Medium => Span::styled("MED  ", Style::default().fg(t.yellow)),
-                RiskLevel::Low => Span::styled("LOW  ", Style::default().fg(t.dim)),
+            let risk_span = if ch.is_deferred_exec {
+                Span::styled(
+                    "EXEC ",
+                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                )
+            } else {
+                match ch.risk {
+                    RiskLevel::High => Span::styled(
+                        "HIGH ",
+                        Style::default().fg(t.red).add_modifier(Modifier::BOLD),
+                    ),
+                    RiskLevel::Medium => Span::styled("MED  ", Style::default().fg(t.yellow)),
+                    RiskLevel::Low => Span::styled("LOW  ", Style::default().fg(t.dim)),
+                }
             };
 
             let suffix = if ch.is_dir { "/" } else { "" };

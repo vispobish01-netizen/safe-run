@@ -37,15 +37,31 @@ pub struct Cli {
     #[arg(long = "no-landlock")]
     pub no_landlock: bool,
 
-    /// Maximum lockdown: isolate network (`--no-net`), mask host secrets, and disable
-    /// automatic per-tool write profiles (`agy`, `claude`, `opencode`, `cargo`, `nvim`, etc.).
+    /// Maximum lockdown: isolate network (`--no-net`), isolate `$HOME` (`--isolate-home`),
+    /// mask host secrets, and disable automatic per-tool write profiles (`agy`, `claude`,
+    /// `opencode`, `cargo`, `nvim`, etc.).
     #[arg(long = "strict")]
     pub strict: bool,
+
+    /// Mount an empty `tmpfs` over `$HOME`, exposing only `--dir`, `--allow-read`,
+    /// `--allow-write`, and (unless `--strict`) tool profile paths.
+    #[arg(long = "isolate-home")]
+    pub isolate_home: bool,
+
+    /// Additional host path(s) exposed read-only under `--isolate-home` (repeatable).
+    #[arg(short = 'r', long = "allow-read", value_name = "PATH")]
+    pub allow_read: Vec<PathBuf>,
 
     /// Additional host path(s) allowed for Landlock write access (repeatable),
     /// e.g. `--allow-write ~/.claude` for AI agent state/history directories.
     #[arg(short = 'w', long = "allow-write", value_name = "PATH")]
     pub allow_write: Vec<PathBuf>,
+
+    /// Allow `--yes` to apply deferred-execution files (`.git/hooks/*`, `.git/config`,
+    /// `.envrc`, `build.rs`, `.cargo/config.toml`, `.vscode/tasks.json`, `.gitattributes`,
+    /// `.gitmodules`).
+    #[arg(long = "allow-exec-configs")]
+    pub allow_exec_configs: bool,
 
     /// TUI color theme: auto, midnight, tokyo-night, catppuccin, terminal-ansi.
     #[arg(long = "theme", default_value = "auto")]

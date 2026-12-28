@@ -1,4 +1,5 @@
 use crate::diff::{BoundedFile, ChangeKind, ChangeSet, FileChange, RiskLevel, read_bounded_file};
+use crate::sandbox::landlock::LandlockEnforcement;
 use crate::ui::highlight::Lang;
 use crate::ui::theme::{Theme, resolve_theme};
 use crate::ui::tree::{TreeEntry, build_project_tree};
@@ -17,7 +18,10 @@ pub struct RunMeta {
     pub elapsed_ms: u128,
     pub run_count: usize,
     pub network_isolated: bool,
-    pub landlock_enabled: bool,
+    pub landlock: LandlockEnforcement,
+    pub home_isolated: bool,
+    pub ipc_masked: usize,
+    pub tiocsti_guarded: bool,
     pub masked_secrets: Vec<PathBuf>,
     pub extra_rw_paths: Vec<PathBuf>,
 }
@@ -154,7 +158,11 @@ impl AppState {
         requested_theme: &str,
     ) -> Self {
         let len = changeset.changes.len();
-        let initial_selected: Vec<bool> = changeset.changes.iter().map(|c| !c.is_ignored).collect();
+        let initial_selected: Vec<bool> = changeset
+            .changes
+            .iter()
+            .map(|c| !c.is_ignored && !c.is_deferred_exec)
+            .collect();
         let active_non_ignored = changeset.changes.iter().filter(|c| !c.is_ignored).count();
         let initial_sidebar = if active_non_ignored == 0 {
             SidebarMode::ProjectTree
@@ -216,8 +224,9 @@ impl AppState {
             SortMode::RiskDesc => {
                 self.visible.sort_by(|&a, &b| {
                     self.changes[b]
-                        .risk
-                        .cmp(&self.changes[a].risk)
+                        .is_deferred_exec
+                        .cmp(&self.changes[a].is_deferred_exec)
+                        .then_with(|| self.changes[b].risk.cmp(&self.changes[a].risk))
                         .then_with(|| self.changes[a].rel_path.cmp(&self.changes[b].rel_path))
                 });
             }
@@ -264,7 +273,12 @@ impl AppState {
         let new_selected: Vec<bool> = changeset
             .changes
             .iter()
-            .map(|c| prev_sel.get(&c.rel_path).copied().unwrap_or(!c.is_ignored))
+            .map(|c| {
+                prev_sel
+                    .get(&c.rel_path)
+                    .copied()
+                    .unwrap_or(!c.is_ignored && !c.is_deferred_exec)
+            })
             .collect();
 
         let had_visible_changes = self.changes.iter().any(|c| !c.is_ignored);
@@ -365,10 +379,11 @@ impl AppState {
         self.selected.iter().filter(|&&s| s).count()
     }
 
-    pub fn selected_risk_summary(&self) -> (usize, usize, usize) {
+    pub fn selected_risk_summary(&self) -> (usize, usize, usize, usize) {
         let mut total = 0;
         let mut deletions = 0;
         let mut high_risk = 0;
+        let mut deferred_exec = 0;
         for (ch, &sel) in self.changes.iter().zip(self.selected.iter()) {
             if sel {
                 total += 1;
@@ -378,9 +393,12 @@ impl AppState {
                 if ch.risk == RiskLevel::High {
                     high_risk += 1;
                 }
+                if ch.is_deferred_exec {
+                    deferred_exec += 1;
+                }
             }
         }
-        (total, deletions, high_risk)
+        (total, deletions, high_risk, deferred_exec)
     }
 
     pub fn diff_line_count(&self) -> usize {

@@ -1,8 +1,10 @@
 pub mod landlock;
 pub mod overlay;
 pub mod profile;
+pub mod seccomp;
 
 use crate::error::Result;
+use landlock::LandlockEnforcement;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -18,8 +20,13 @@ pub struct SandboxConfig {
     pub enable_landlock: bool,
     /// If true, mask host credential paths (~/.ssh, ~/.aws, etc.) inside the mount namespace.
     pub hide_secrets: bool,
+    /// If true, mount an empty `tmpfs` over `$HOME` and expose only `target_dir`,
+    /// `extra_rw_paths`, and `extra_ro_paths`.
+    pub isolate_home: bool,
     /// Additional canonical host paths explicitly granted write access under Landlock.
     pub extra_rw_paths: Vec<PathBuf>,
+    /// Additional canonical host paths exposed read-only under `--isolate-home`.
+    pub extra_ro_paths: Vec<PathBuf>,
     /// If true, disable automatic per-tool Landlock profiles.
     pub strict: bool,
 }
@@ -94,6 +101,8 @@ pub trait SandboxSession {
     fn exec(&mut self, command: &[String]) -> Result<ExecOutcome>;
     fn upper_dir(&self) -> &Path;
     fn masked_secrets(&self) -> &[PathBuf];
+    fn landlock_status(&self) -> LandlockEnforcement;
+    fn ipc_masked_count(&self) -> usize;
 }
 
 #[cfg(test)]

@@ -394,7 +394,12 @@ mod tests {
             elapsed_ms: 12,
             run_count: 1,
             network_isolated: true,
-            landlock_enabled: true,
+            landlock: crate::sandbox::landlock::LandlockEnforcement::FullyEnforced {
+                kernel_abi: 6,
+            },
+            home_isolated: false,
+            ipc_masked: 2,
+            tiocsti_guarded: true,
             masked_secrets: vec![],
             extra_rw_paths: vec![],
         };
@@ -404,6 +409,7 @@ mod tests {
                 kind: ChangeKind::Added,
                 is_dir: false,
                 is_ignored: false,
+                is_deferred_exec: false,
                 risk: RiskLevel::Low,
                 risk_reason: "new entry",
                 lines_added: 5,
@@ -415,6 +421,7 @@ mod tests {
                 kind: ChangeKind::Deleted,
                 is_dir: false,
                 is_ignored: false,
+                is_deferred_exec: false,
                 risk: RiskLevel::High,
                 risk_reason: "deletion",
                 lines_added: 0,
@@ -426,6 +433,7 @@ mod tests {
                 kind: ChangeKind::Added,
                 is_dir: false,
                 is_ignored: true,
+                is_deferred_exec: false,
                 risk: RiskLevel::Low,
                 risk_reason: "build/ignored artifact",
                 lines_added: 0,
@@ -579,6 +587,7 @@ mod tests {
             kind: ChangeKind::Added,
             is_dir: false,
             is_ignored: false,
+            is_deferred_exec: false,
             risk: RiskLevel::Low,
             risk_reason: "new entry",
             lines_added: 1,
@@ -614,6 +623,7 @@ mod tests {
             kind: ChangeKind::Added,
             is_dir: false,
             is_ignored: false,
+            is_deferred_exec: false,
             risk: RiskLevel::High,
             risk_reason: "sensitive config/script",
             lines_added: 2,
@@ -647,7 +657,12 @@ mod tests {
             elapsed_ms: 0,
             run_count: 0,
             network_isolated: true,
-            landlock_enabled: true,
+            landlock: crate::sandbox::landlock::LandlockEnforcement::FullyEnforced {
+                kernel_abi: 6,
+            },
+            home_isolated: false,
+            ipc_masked: 2,
+            tiocsti_guarded: true,
             masked_secrets: vec![],
             extra_rw_paths: vec![],
         };
@@ -669,6 +684,7 @@ mod tests {
             kind: ChangeKind::Added,
             is_dir: false,
             is_ignored: false,
+            is_deferred_exec: false,
             risk: RiskLevel::Low,
             risk_reason: "new entry",
             lines_added: 1,
@@ -746,6 +762,7 @@ mod tests {
                 kind: ChangeKind::TypeChanged,
                 is_dir: true,
                 is_ignored: false,
+                is_deferred_exec: false,
                 risk: RiskLevel::High,
                 risk_reason: "type replaced",
                 lines_added: 0,
@@ -757,6 +774,7 @@ mod tests {
                 kind: ChangeKind::Added,
                 is_dir: false,
                 is_ignored: false,
+                is_deferred_exec: false,
                 risk: RiskLevel::Low,
                 risk_reason: "new entry",
                 lines_added: 1,
@@ -788,6 +806,7 @@ mod tests {
             kind: ChangeKind::Added,
             is_dir: false,
             is_ignored: false,
+            is_deferred_exec: false,
             risk: RiskLevel::Low,
             risk_reason: "new entry",
             lines_added: 1,
@@ -802,5 +821,82 @@ mod tests {
             "raw_patch was: {}",
             preview.raw_patch
         );
+    }
+
+    #[test]
+    fn deferred_exec_starts_unchecked_and_sorts_first() {
+        let meta = RunMeta {
+            command_line: "git init".into(),
+            exit_code: 0,
+            elapsed_ms: 5,
+            run_count: 1,
+            network_isolated: true,
+            landlock: crate::sandbox::landlock::LandlockEnforcement::FullyEnforced {
+                kernel_abi: 6,
+            },
+            home_isolated: true,
+            ipc_masked: 2,
+            tiocsti_guarded: true,
+            masked_secrets: vec![],
+            extra_rw_paths: vec![],
+        };
+        let changes = vec![
+            FileChange {
+                rel_path: "a_deleted.rs".into(),
+                kind: ChangeKind::Deleted,
+                is_dir: false,
+                is_ignored: false,
+                is_deferred_exec: false,
+                risk: RiskLevel::High,
+                risk_reason: "deletion",
+                lines_added: 0,
+                lines_removed: 3,
+                size_delta: -20,
+            },
+            FileChange {
+                rel_path: ".git/hooks/post-checkout".into(),
+                kind: ChangeKind::Added,
+                is_dir: false,
+                is_ignored: false,
+                is_deferred_exec: true,
+                risk: RiskLevel::High,
+                risk_reason: "deferred execution",
+                lines_added: 2,
+                lines_removed: 0,
+                size_delta: 30,
+            },
+        ];
+        let mut app = AppState::new(
+            PathBuf::from("/tmp"),
+            meta,
+            ChangeSet { changes },
+            "midnight",
+        );
+        assert_eq!(app.selected, vec![true, false]);
+        assert_eq!(app.visible, vec![1, 0]);
+
+        // `refresh_after_exec` must also keep new deferred-exec entries unchecked.
+        let hook2 = FileChange {
+            rel_path: ".envrc".into(),
+            kind: ChangeKind::Added,
+            is_dir: false,
+            is_ignored: false,
+            is_deferred_exec: true,
+            risk: RiskLevel::High,
+            risk_reason: "deferred execution",
+            lines_added: 1,
+            lines_removed: 0,
+            size_delta: 12,
+        };
+        app.refresh_after_exec(
+            ChangeSet {
+                changes: vec![hook2],
+            },
+            "touch .envrc".into(),
+            0,
+            2,
+            None,
+        );
+        assert_eq!(app.selected, vec![false]);
     }
 }

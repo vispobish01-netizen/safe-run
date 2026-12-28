@@ -232,6 +232,7 @@ mod tests {
             kind: ChangeKind::TypeChanged,
             is_dir: false,
             is_ignored: false,
+            is_deferred_exec: false,
             risk: RiskLevel::High,
             risk_reason: "type replaced",
             lines_added: 1,

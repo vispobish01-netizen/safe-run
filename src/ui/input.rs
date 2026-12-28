@@ -394,13 +394,13 @@ fn deselect_dependent_children(app: &mut AppState, dir_rel: &Path) {
 }
 
 fn request_apply(app: &mut AppState) -> InputAction {
-    let (total, deletions, high_risk) = app.selected_risk_summary();
+    let (total, deletions, high_risk, deferred_exec) = app.selected_risk_summary();
     if total == 0 {
         app.status_toast =
             Some("No changes selected to apply (press ! to run or q to exit).".into());
         return InputAction::Continue;
     }
-    if deletions > 0 || high_risk > 0 {
+    if deletions > 0 || high_risk > 0 || deferred_exec > 0 {
         app.modal = Modal::ConfirmApply;
         InputAction::Continue
     } else {

@@ -19,10 +19,11 @@ safe-run undo         # Revert the most recent applied session
 ## Features
 
 - **Self-OverlayFS isolation**: Mounts `overlayfs` directly over the target directory inside `CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID` (with private `/proc` and automatic teardown of background child processes on exit). Both relative and absolute writes hit `upperdir`; the host directory stays untouched until you apply changes.
-- **Landlock write confinement (`ABI::V5`)**: Restricts writes to the target directory, private `/tmp`, explicitly passed `--allow-write` paths, and tool-scoped profiles (disabled under `--strict`).
-- **Default-on credential masking**: Bind-mounts empty read-only stubs over `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.docker`, `~/.config/gh`, `~/.config/gcloud`, `~/.netrc`, `~/.git-credentials`, `~/.npmrc`, and `~/.pypirc`. Opt out with `--allow-secrets`.
+- **Landlock write & socket confinement (`ABI::V5` / `ABI::V6`)**: Restricts writes to the target directory, private `/tmp`, explicitly passed `--allow-write` paths, and tool-scoped profiles (disabled under `--strict`). Probes kernel Landlock ABI at startup, fails closed when `NotEnforced`, reports exact ABI status in the header/Audit modal, and enables `Scope::AbstractUnixSocket` (`ABI::V6+`) when host networking is left open.
+- **IPC, runtime dir & credential isolation**: Mounts an empty read-only `tmpfs` over `$XDG_RUNTIME_DIR`, masks `/run/dbus`, `/run/libvirt`, `/var/run/docker.sock`, `/run/podman/podman.sock`, `/run/containerd/containerd.sock`, and `SSH_AUTH_SOCK`, scrubs `DBUS_SESSION_BUS_ADDRESS`/`SSH_AUTH_SOCK`/`GPG_AGENT_INFO`, closes inherited file descriptors (`> 2`), and installs a seccomp-BPF guard against legacy `TIOCSTI`/`TIOCLINUX`. Also bind-mounts empty read-only stubs over `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.docker`, `~/.config/gh`, `~/.config/gcloud`, `~/.netrc`, `~/.git-credentials`, `~/.npmrc`, and `~/.pypirc` (opt out with `--allow-secrets`).
+- **Home isolation (`--isolate-home`, enabled in `--strict`)**: Mounts an empty `tmpfs` over `$HOME`, exposing only `--dir`, `--allow-read`, `--allow-write`, and (outside `--strict`) tool-profile paths.
 - **Network isolation (`--no-net`)**: Runs commands inside an empty `CLONE_NEWNET` namespace.
-- **Review and selective apply**: Flags deletions, type replacements, symlinks, sensitive files (`Cargo.toml`, `package.json`, `.env*`, `.github/`, `*.sh`), and added executable bits. Supports per-file selection, unified/split diff, patch export (`git apply`-compatible), and owner-only `0700` undo snapshots.
+- **Review and selective apply**: Flags deletions, type replacements, symlinks, sensitive files (`Cargo.toml`, `package.json`, `.env*`, `.github/`, `*.sh`), and added executable bits. Deferred-execution configs (`.git/hooks/*`, `.git/config`, `.gitattributes`, `.gitmodules`, `.envrc`, `.vscode/tasks.json`, `build.rs`, `.cargo/config.toml`) get a dedicated `[EXEC]` badge, start unchecked in the TUI, and are blocked under `--yes` unless `--allow-exec-configs` is passed. Supports per-file selection, unified/split diff, patch export (`git apply`-compatible), and owner-only `0700` undo snapshots.
 
 ## Requirements
 
@@ -105,8 +106,11 @@ safe-run undo                  # Revert the latest applied snapshot for --dir
 | :--- | :--- |
 | `-d`, `--dir <DIR>` | Directory to isolate and protect (default: `.`) |
 | `--no-net` | Disable network access inside the sandbox (`CLONE_NEWNET`) |
-| `--strict` | Enable `--no-net`, keep secrets masked, and disable automatic per-tool write profiles |
+| `--strict` | Enable `--no-net`, `--isolate-home`, keep secrets masked, and disable automatic per-tool write profiles |
+| `--isolate-home` | Mount an empty `tmpfs` over `$HOME`, exposing only `--dir`, `--allow-read`, `--allow-write`, and tool profiles |
+| `-r`, `--allow-read <PATH>` | Additional host path exposed read-only under `--isolate-home` (repeatable) |
 | `-w`, `--allow-write <PATH>` | Additional host path allowed for Landlock write access (repeatable) |
+| `--allow-exec-configs` | Allow `--yes` to apply deferred-execution files (`.git/hooks/*`, `.git/config`, `.envrc`, `build.rs`, `.cargo/config.toml`, `.vscode/tasks.json`, `.gitattributes`, `.gitmodules`) |
 | `--allow-secrets` | Expose host credential paths instead of masking them |
 | `--no-landlock` | Disable Landlock filesystem confinement (debugging or older kernels) |
 | `--theme <THEME>` | TUI color theme: `auto`, `midnight`, `tokyo-night`, `catppuccin`, `terminal-ansi` |

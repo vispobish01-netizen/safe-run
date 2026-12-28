@@ -479,7 +479,9 @@ mod tests {
             disable_network: true,
             enable_landlock: false,
             hide_secrets: false,
+            isolate_home: false,
             extra_rw_paths: vec![],
+            extra_ro_paths: vec![],
             strict: false,
         })
         .expect("create session");
@@ -550,7 +552,9 @@ mod tests {
             disable_network: true,
             enable_landlock: false,
             hide_secrets: false,
+            isolate_home: false,
             extra_rw_paths: vec![],
+            extra_ro_paths: vec![],
             strict: false,
         })
         .unwrap();
@@ -617,6 +621,7 @@ mod tests {
                 kind: ChangeKind::Added,
                 is_dir: false,
                 is_ignored: false,
+                is_deferred_exec: false,
                 risk: crate::diff::RiskLevel::Low,
                 risk_reason: "new entry",
                 lines_added: 1,

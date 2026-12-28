@@ -105,6 +105,7 @@ pub struct FileChange {
     pub kind: ChangeKind,
     pub is_dir: bool,
     pub is_ignored: bool,
+    pub is_deferred_exec: bool,
     pub risk: RiskLevel,
     pub risk_reason: &'static str,
     pub lines_added: usize,
@@ -144,6 +145,10 @@ impl ChangeSet {
             .iter()
             .filter(|c| c.risk == RiskLevel::High)
             .count()
+    }
+
+    pub fn deferred_exec_changes(&self) -> Vec<&FileChange> {
+        self.changes.iter().filter(|c| c.is_deferred_exec).collect()
     }
 }
 
@@ -245,8 +250,12 @@ fn build_change(
     rules: &IgnoreRules,
 ) -> FileChange {
     let is_ignored = is_ignored_path(&rel_path, rules);
+    let is_deferred_exec =
+        !is_ignored && kind != ChangeKind::Deleted && is_deferred_exec_path(&rel_path);
     let (risk, risk_reason) = if is_ignored {
         (RiskLevel::Low, "build/ignored artifact")
+    } else if is_deferred_exec {
+        (RiskLevel::High, "deferred execution")
     } else {
         assess_risk(&rel_path, kind, is_dir, lower_meta, upper_meta)
     };
@@ -267,6 +276,7 @@ fn build_change(
         kind,
         is_dir,
         is_ignored,
+        is_deferred_exec,
         risk,
         risk_reason,
         lines_added,
@@ -306,6 +316,35 @@ fn assess_risk(
             }
         }
     }
+}
+
+/// Returns `true` for repository paths whose contents are automatically executed
+/// later by Git, Cargo, direnv, or editors on the host.
+pub fn is_deferred_exec_path(rel_path: &Path) -> bool {
+    let name = rel_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let path_str = rel_path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+
+    if path_str.starts_with(".git/hooks/")
+        || path_str == ".git/hooks"
+        || path_str == ".git/config"
+        || path_str == ".vscode/tasks.json"
+        || path_str == ".cargo/config.toml"
+        || path_str == ".cargo/config"
+    {
+        return true;
+    }
+
+    matches!(
+        name.as_str(),
+        ".gitattributes" | ".gitmodules" | ".envrc" | "build.rs"
+    )
 }
 
 fn is_sensitive_path(rel_path: &Path) -> bool {
@@ -727,7 +766,9 @@ mod tests {
             disable_network: true,
             enable_landlock: false,
             hide_secrets: false,
+            isolate_home: false,
             extra_rw_paths: vec![],
+            extra_ro_paths: vec![],
             strict: false,
         })
         .unwrap();
@@ -776,7 +817,9 @@ mod tests {
             disable_network: true,
             enable_landlock: false,
             hide_secrets: false,
+            isolate_home: false,
             extra_rw_paths: vec![],
+            extra_ro_paths: vec![],
             strict: false,
         })
         .unwrap();
@@ -792,5 +835,24 @@ mod tests {
         let cs = compute_changeset(&target, session.upper_dir()).unwrap();
         assert_eq!(cs.changes.len(), 1);
         assert_eq!(cs.changes[0].rel_path, Path::new("real.txt"));
+    }
+
+    #[test]
+    fn deferred_exec_classifies_dangerous_configs_but_not_ordinary_git_objects() {
+        assert!(is_deferred_exec_path(Path::new(".git/hooks/pre-commit")));
+        assert!(is_deferred_exec_path(Path::new(".git/config")));
+        assert!(is_deferred_exec_path(Path::new(".gitattributes")));
+        assert!(is_deferred_exec_path(Path::new(".gitmodules")));
+        assert!(is_deferred_exec_path(Path::new(".envrc")));
+        assert!(is_deferred_exec_path(Path::new(".vscode/tasks.json")));
+        assert!(is_deferred_exec_path(Path::new("build.rs")));
+        assert!(is_deferred_exec_path(Path::new("subcrate/build.rs")));
+        assert!(is_deferred_exec_path(Path::new(".cargo/config.toml")));
+        assert!(is_deferred_exec_path(Path::new(".cargo/config")));
+
+        assert!(!is_deferred_exec_path(Path::new(".git/HEAD")));
+        assert!(!is_deferred_exec_path(Path::new(".git/objects/ab/cdef")));
+        assert!(!is_deferred_exec_path(Path::new(".git/refs/heads/main")));
+        assert!(!is_deferred_exec_path(Path::new("src/main.rs")));
     }
 }

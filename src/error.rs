@@ -13,6 +13,14 @@ pub enum SafeRunError {
     #[error("allow-write path does not exist: {0}")]
     InvalidWritePath(PathBuf),
 
+    #[error("allow-read path does not exist: {0}")]
+    InvalidReadPath(PathBuf),
+
+    #[error(
+        "refusing to apply deferred-execution file(s) with --yes: {0} (review interactively or pass --allow-exec-configs)"
+    )]
+    DeferredExecBlocked(String),
+
     #[error("no command provided to execute")]
     EmptyCommand,
 
