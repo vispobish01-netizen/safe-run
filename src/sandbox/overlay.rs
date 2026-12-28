@@ -24,10 +24,32 @@ use std::time::Instant;
 /// PID-1 mini-init can forward `SIGTERM`/`SIGHUP` cleanly.
 static SANDBOX_MAIN_CHILD_PID: AtomicI32 = AtomicI32::new(0);
 
+/// Active outer supervisor child PID and termination signal in the parent
+/// process so `SIGTERM`/`SIGHUP` in direct CLI mode forwards to the sandbox,
+/// unwinds cleanly, and runs `SessionGuard::drop`.
+static EXEC_ACTIVE_CHILD: AtomicI32 = AtomicI32::new(0);
+static EXEC_TERM_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+/// Returns true if the most recent `OverlaySession::exec` was interrupted by `SIGTERM`/`SIGHUP`.
+pub(crate) fn exec_terminated_by_signal() -> bool {
+    EXEC_TERM_SIGNAL.load(Ordering::Relaxed) != 0
+}
+
 extern "C" fn forward_signal_to_sandbox_child(sig: libc::c_int) {
     let pid = SANDBOX_MAIN_CHILD_PID.load(Ordering::Relaxed);
     if pid > 0 {
         // SAFETY: `libc::kill` is async-signal-safe; `pid` is our direct child inside the PID ns.
+        unsafe {
+            libc::kill(pid, sig);
+        }
+    }
+}
+
+extern "C" fn handle_exec_term(sig: libc::c_int) {
+    EXEC_TERM_SIGNAL.store(sig, Ordering::Relaxed);
+    let pid = EXEC_ACTIVE_CHILD.load(Ordering::Relaxed);
+    if pid > 0 {
+        // SAFETY: `libc::kill` is async-signal-safe; `pid` is our direct supervisor child.
         unsafe {
             libc::kill(pid, sig);
         }
@@ -166,7 +188,8 @@ impl SandboxSession for OverlaySession {
         let gid = getgid().as_raw();
         let uid_map = format!("{uid} {uid} 1\n");
         let gid_map = format!("{gid} {gid} 1\n");
-        let isolate_tmp = !self.config.target_dir.starts_with("/tmp");
+        let isolate_tmp = !self.config.target_dir.starts_with("/tmp")
+            && !effective_rw_paths.iter().any(|p| p.starts_with("/tmp"));
 
         let (err_read_fd, err_write_fd) = pipe2(OFlag::O_CLOEXEC)
             .map_err(|e| SafeRunError::SandboxSetup(format!("pipe2 failed: {e}")))?;
@@ -406,8 +429,18 @@ impl SandboxSession for OverlaySession {
             Ok(ForkResult::Parent { child }) => {
                 drop(err_write_fd);
 
-                // SAFETY: Setting `SIGINT` to `SigIgn` is always valid and async-signal-safe.
+                EXEC_TERM_SIGNAL.store(0, Ordering::Relaxed);
+                EXEC_ACTIVE_CHILD.store(child.as_raw(), Ordering::Relaxed);
+
+                // SAFETY: Setting `SIGINT` to `SigIgn` and `SIGTERM`/`SIGHUP` to our
+                // async-signal-safe forwarding handler is always valid.
                 let prev_sigint = unsafe { signal(Signal::SIGINT, SigHandler::SigIgn) }.ok();
+                // SAFETY: `handle_exec_term` only performs atomic operations and `libc::kill`.
+                let prev_sigterm =
+                    unsafe { signal(Signal::SIGTERM, SigHandler::Handler(handle_exec_term)) }.ok();
+                // SAFETY: Same async-signal-safe `handle_exec_term` handler for `SIGHUP`.
+                let prev_sighup =
+                    unsafe { signal(Signal::SIGHUP, SigHandler::Handler(handle_exec_term)) }.ok();
 
                 let mut err_buf = Vec::new();
                 let mut chunk = [0u8; 512];
@@ -427,18 +460,43 @@ impl SandboxSession for OverlaySession {
                         Err(nix::errno::Errno::EINTR) => continue,
                         Err(e) => {
                             let _ = kill(child, Signal::SIGKILL);
+                            EXEC_ACTIVE_CHILD.store(0, Ordering::Relaxed);
                             if let Some(prev) = prev_sigint {
                                 // SAFETY: Restoring the exact previous `SIGINT` handler saved above.
                                 let _ = unsafe { signal(Signal::SIGINT, prev) };
+                            }
+                            if let Some(prev) = prev_sigterm {
+                                // SAFETY: Restoring the exact previous `SIGTERM` handler saved above.
+                                let _ = unsafe { signal(Signal::SIGTERM, prev) };
+                            }
+                            if let Some(prev) = prev_sighup {
+                                // SAFETY: Restoring the exact previous `SIGHUP` handler saved above.
+                                let _ = unsafe { signal(Signal::SIGHUP, prev) };
                             }
                             return Err(SafeRunError::SandboxSetup(format!("waitpid failed: {e}")));
                         }
                     }
                 };
 
+                EXEC_ACTIVE_CHILD.store(0, Ordering::Relaxed);
                 if let Some(prev) = prev_sigint {
                     // SAFETY: Restoring the exact previous `SIGINT` handler saved above.
                     let _ = unsafe { signal(Signal::SIGINT, prev) };
+                }
+                if let Some(prev) = prev_sigterm {
+                    // SAFETY: Restoring the exact previous `SIGTERM` handler saved above.
+                    let _ = unsafe { signal(Signal::SIGTERM, prev) };
+                }
+                if let Some(prev) = prev_sighup {
+                    // SAFETY: Restoring the exact previous `SIGHUP` handler saved above.
+                    let _ = unsafe { signal(Signal::SIGHUP, prev) };
+                }
+
+                let term_sig = EXEC_TERM_SIGNAL.load(Ordering::Relaxed);
+                if term_sig != 0 {
+                    return Err(SafeRunError::SandboxSetup(format!(
+                        "terminated by signal {term_sig}"
+                    )));
                 }
 
                 if !err_buf.is_empty() {
@@ -509,25 +567,68 @@ fn format_overlay_mount_error(target_dir: &Path, err: nix::errno::Errno) -> Stri
     }
 }
 
+fn is_noexec_mount(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_path) = CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
+    // SAFETY: `c_path` is a valid NUL-terminated path and `stat` is a properly aligned
+    // writable `statvfs` buffer valid for the duration of the syscall.
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), stat.as_mut_ptr()) };
+    if rc == 0 {
+        // SAFETY: `libc::statvfs` returned 0, so `stat` is fully initialized by the kernel.
+        let st = unsafe { stat.assume_init() };
+        (st.f_flag & libc::ST_NOEXEC) != 0
+    } else {
+        false
+    }
+}
+
 fn create_session_dir(target_dir: &Path) -> Result<PathBuf> {
-    let candidates: Vec<PathBuf> = [
-        std::env::var_os("SAFE_RUN_TMPDIR")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from),
+    let mut candidates = Vec::new();
+    let explicit_tmp = std::env::var_os("SAFE_RUN_TMPDIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let has_explicit = explicit_tmp.is_some();
+
+    let raw_candidates = [
+        explicit_tmp,
         std::env::var_os("XDG_RUNTIME_DIR")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from),
         Some(std::env::temp_dir()),
-    ]
-    .into_iter()
-    .flatten()
-    .filter_map(|dir| {
-        let canon = dir.canonicalize().ok()?;
-        (canon.is_dir() && !canon.starts_with(target_dir)).then_some(canon)
-    })
-    .collect();
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|h| PathBuf::from(h).join(".cache")),
+    ];
 
-    for base in candidates {
+    for dir in raw_candidates.into_iter().flatten() {
+        if let Ok(canon) = dir.canonicalize()
+            && canon.is_dir()
+            && !canon.starts_with(target_dir)
+            && !candidates.contains(&canon)
+        {
+            candidates.push(canon);
+        }
+    }
+
+    // Prefer exec-capable scratch directories so running freshly compiled binaries
+    // inside `/tmp` (e.g. `cargo test` build scripts) works even if `/tmp` or
+    // `/run/user/$UID` is mounted `noexec`. Respect an explicit `SAFE_RUN_TMPDIR`
+    // as highest priority.
+    let mut ordered = Vec::with_capacity(candidates.len());
+    let mut noexec_fallback = Vec::new();
+    for (idx, cand) in candidates.into_iter().enumerate() {
+        if (has_explicit && idx == 0) || !is_noexec_mount(&cand) {
+            ordered.push(cand);
+        } else {
+            noexec_fallback.push(cand);
+        }
+    }
+    ordered.extend(noexec_fallback);
+
+    for base in ordered {
         if let Ok(tmp) = tempfile::Builder::new()
             .prefix("safe-run-")
             .permissions(fs::Permissions::from_mode(0o700))

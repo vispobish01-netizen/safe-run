@@ -73,6 +73,7 @@ pub(crate) enum Modal {
     None,
     Help,
     ConfirmApply,
+    ConfirmRollback,
     Audit,
 }
 
@@ -307,6 +308,10 @@ impl AppState {
 
     pub fn ignored_count(&self) -> usize {
         self.changes.iter().filter(|c| c.is_ignored).count()
+    }
+
+    pub fn active_change_count(&self) -> usize {
+        self.changes.iter().filter(|c| !c.is_ignored).count()
     }
 
     pub fn active_list_len(&self) -> usize {
@@ -664,6 +669,9 @@ pub(crate) fn build_diff_preview(
                     raw_patch.push(' ');
                     raw_patch.push_str(raw_line);
                     raw_patch.push('\n');
+                    if ch.missing_newline() {
+                        raw_patch.push_str("\\ No newline at end of file\n");
+                    }
                     let old_ln = ch.old_index().map(|i| i + 1);
                     let new_ln = ch.new_index().map(|i| i + 1);
                     unified.push(DiffLine::Context(old_ln, new_ln, text.clone()));
@@ -677,6 +685,9 @@ pub(crate) fn build_diff_preview(
                     raw_patch.push('-');
                     raw_patch.push_str(raw_line);
                     raw_patch.push('\n');
+                    if ch.missing_newline() {
+                        raw_patch.push_str("\\ No newline at end of file\n");
+                    }
                     let ln = ch.old_index().map_or(0, |i| i + 1);
                     unified.push(DiffLine::Removed(ln, text.clone()));
                     pending_del.push((ln, text));
@@ -685,6 +696,9 @@ pub(crate) fn build_diff_preview(
                     raw_patch.push('+');
                     raw_patch.push_str(raw_line);
                     raw_patch.push('\n');
+                    if ch.missing_newline() {
+                        raw_patch.push_str("\\ No newline at end of file\n");
+                    }
                     let ln = ch.new_index().map_or(0, |i| i + 1);
                     unified.push(DiffLine::Added(ln, text.clone()));
                     pending_ins.push((ln, text));

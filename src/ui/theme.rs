@@ -406,7 +406,7 @@ fn parse_pywal_json(raw: &str) -> Option<Theme> {
 
 fn parse_hex_color(raw: &str) -> Option<(u8, u8, u8)> {
     let hex = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
-    if hex.len() != 6 && hex.len() != 8 {
+    if !hex.is_ascii() || (hex.len() != 6 && hex.len() != 8) {
         return None;
     }
     let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
@@ -507,6 +507,13 @@ mod tests {
     #[test]
     fn encodes_base64_for_osc52() {
         assert_eq!(base64_encode(b"safe-run"), "c2FmZS1ydW4=");
+    }
+
+    #[test]
+    fn parse_hex_color_rejects_multibyte_utf8_without_panicking() {
+        for bad in ["🚀ab", "#🚀ab", "آبی", "سلام", "#آبی"] {
+            assert_eq!(parse_hex_color(bad), None, "must safely reject `{bad}`");
+        }
     }
 
     #[test]

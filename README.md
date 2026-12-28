@@ -16,7 +16,7 @@ safe-run undo         # Revert even AFTER pressing Apply!
 
 ## Why `safe-run`?
 
-- **0ms Snapshot (`Rootless Self-OverlayFS`)**: Mounts `overlayfs` directly over your target directory inside a private `CLONE_NEWUSER | CLONE_NEWNS` namespace. Both relative and absolute paths hit the overlay while your real directory stays untouched.
+- **0ms Snapshot (`Rootless Self-OverlayFS`)**: Mounts `overlayfs` directly over your target directory inside a private `CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID` namespace (with private `/proc` and automatic teardown of all background child processes on exit). Both relative and absolute paths hit the overlay while your real directory stays untouched.
 - **Kernel-Enforced Write Jail (`Landlock LSM`)**: Blocks any write outside your workspace and private `/tmp` (`~/.bashrc`, `~/.ssh`, etc.) directly in the Linux kernel (`EACCES`).
 - **Network Kill-Switch (`--no-net`)**: Drops the child into an isolated `CLONE_NEWNET` namespace.
 - **Credential Masking (ON by default)**: Bind-mounts empty read-only stubs over `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.netrc`, and more so agents cannot read your host secrets (pass `--allow-secrets` only when explicitly needed).
@@ -29,8 +29,23 @@ safe-run undo         # Revert even AFTER pressing Apply!
 ## Requirements
 
 - Linux kernel `>= 5.13` with unprivileged user namespaces, rootless `overlayfs` (`userxattr`), and `Landlock LSM`.
+- Optional: set `SAFE_RUN_TMPDIR` to choose a custom scratch filesystem (useful when `/run/user/$UID` or `/tmp` is small or mounted `noexec`).
+- **Ubuntu 24.04+**: if AppArmor blocks unprivileged user namespaces with `EPERM`, temporarily allow them with:
+  ```bash
+  sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+  ```
 
 ## Install
+
+### Prebuilt static binary (any Linux `x86_64` / `aarch64`, no Rust required)
+
+Download the latest `safe-run-v*-linux-musl.tar.gz` from [GitHub Releases](https://github.com/vispobish01-netizen/safe-run/releases), then:
+
+```bash
+tar -xzf safe-run-*.tar.gz && ./safe-run-*/install.sh
+```
+
+### Build from source
 
 ```bash
 ./install.sh
@@ -88,7 +103,7 @@ safe-run --theme tokyo-night <command...>
 | `i` | Open Sandbox Security & Audit Inspector |
 | `?` | Toggle Keyboard Shortcuts overlay |
 | `Enter` / `y` | Apply selected (with confirm modal on deletions/high-risk) |
-| `q` / `Esc` | Discard all changes (0ms rollback) |
+| `q` / `Esc` | Clear active filter (`Esc`), or discard all changes (prompts confirmation when unsaved changes exist; `:q!` / `Ctrl+C` discards immediately) |
 
 ## Themes
 

@@ -1,7 +1,9 @@
 use crate::diff::{ChangeKind, ChangeSet, FileChange, RiskLevel};
 use owo_colors::OwoColorize;
 use similar::{ChangeTag, TextDiff};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 const MAX_DIFF_BYTES: u64 = 1024 * 1024; // 1 MiB cap for inline text diff
@@ -10,8 +12,9 @@ const MAX_DIFF_BYTES: u64 = 1024 * 1024; // 1 MiB cap for inline text diff
 /// Build/cache artifacts (`is_ignored`) are collapsed into a single footer line
 /// so commands like `cargo test` or `npm test` never flood the terminal.
 pub fn print_summary(changeset: &ChangeSet) {
+    let mut out = io::stdout().lock();
     if changeset.is_empty() {
-        println!("{}", "No filesystem changes detected.".dimmed());
+        let _ = writeln!(out, "{}", "No filesystem changes detected.".dimmed());
         return;
     }
 
@@ -41,7 +44,8 @@ pub fn print_summary(changeset: &ChangeSet) {
         String::new()
     };
 
-    println!(
+    let _ = writeln!(
+        out,
         "\n{} {}{} ({} {} {}){}",
         "Behavioral Diff:".bold(),
         format!("{} change(s)", visible.len()).cyan(),
@@ -59,49 +63,49 @@ pub fn print_summary(changeset: &ChangeSet) {
             RiskLevel::High => format!(" {}", "[HIGH]".red().bold()),
             RiskLevel::Medium | RiskLevel::Low => String::new(),
         };
-        match change.kind {
-            ChangeKind::Added => {
-                println!(
-                    "  {} {}{}{}",
-                    "+".green().bold(),
-                    clean_path.green(),
-                    suffix,
-                    risk_badge
-                );
-            }
-            ChangeKind::Modified => {
-                println!(
-                    "  {} {}{}{}",
-                    "~".yellow().bold(),
-                    clean_path.yellow(),
-                    suffix,
-                    risk_badge
-                );
-            }
-            ChangeKind::Deleted => {
-                println!(
-                    "  {} {}{}{}",
-                    "-".red().bold(),
-                    clean_path.red(),
-                    suffix,
-                    risk_badge
-                );
-            }
-            ChangeKind::TypeChanged => {
-                println!(
-                    "  {} {}{} {}{}",
-                    "!".magenta().bold(),
-                    clean_path.magenta(),
-                    suffix,
-                    "(type changed)".dimmed(),
-                    risk_badge
-                );
-            }
+        let res = match change.kind {
+            ChangeKind::Added => writeln!(
+                out,
+                "  {} {}{}{}",
+                "+".green().bold(),
+                clean_path.green(),
+                suffix,
+                risk_badge
+            ),
+            ChangeKind::Modified => writeln!(
+                out,
+                "  {} {}{}{}",
+                "~".yellow().bold(),
+                clean_path.yellow(),
+                suffix,
+                risk_badge
+            ),
+            ChangeKind::Deleted => writeln!(
+                out,
+                "  {} {}{}{}",
+                "-".red().bold(),
+                clean_path.red(),
+                suffix,
+                risk_badge
+            ),
+            ChangeKind::TypeChanged => writeln!(
+                out,
+                "  {} {}{} {}{}",
+                "!".magenta().bold(),
+                clean_path.magenta(),
+                suffix,
+                "(type changed)".dimmed(),
+                risk_badge
+            ),
+        };
+        if res.is_err() {
+            return;
         }
     }
 
     if ignored_count > 0 {
-        println!(
+        let _ = writeln!(
+            out,
             "  {}",
             format!("... {ignored_count} ignored build/cache artifact(s) omitted.").dimmed()
         );
@@ -128,36 +132,50 @@ fn sanitize_display(path: &Path) -> String {
 fn render_file_diff(target_dir: &Path, upper_dir: &Path, change: &FileChange) {
     let lower_path = target_dir.join(&change.rel_path);
     let upper_path = upper_dir.join(&change.rel_path);
+    let mut out = io::stdout().lock();
 
-    println!(
+    if writeln!(
+        out,
         "\n{}",
         format!("--- {}", sanitize_display(&change.rel_path)).bold()
-    );
+    )
+    .is_err()
+    {
+        return;
+    }
 
     match change.kind {
         ChangeKind::Added => match read_text_preview(&upper_path) {
-            Preview::Text(new_text) => print_text_diff("", &new_text),
+            Preview::Text(new_text) => print_text_diff(&mut out, "", &new_text),
             Preview::Symlink(dst) => {
-                println!("  {}", format!("+ symlink -> {}", dst.display()).green())
+                let _ = writeln!(
+                    out,
+                    "  {}",
+                    format!("+ symlink -> {}", dst.display()).green()
+                );
             }
             Preview::Binary(size) => {
-                println!("  {}", format!("+ <binary file, {size} bytes>").green())
+                let _ = writeln!(
+                    out,
+                    "  {}",
+                    format!("+ <binary file, {size} bytes>").green()
+                );
             }
             Preview::TooLarge(size) => {
-                println!("  {}", format!("+ <large file, {size} bytes>").green())
+                let _ = writeln!(out, "  {}", format!("+ <large file, {size} bytes>").green());
             }
             Preview::Unavailable => {}
         },
         ChangeKind::Deleted => match read_text_preview(&lower_path) {
-            Preview::Text(old_text) => print_text_diff(&old_text, ""),
+            Preview::Text(old_text) => print_text_diff(&mut out, &old_text, ""),
             Preview::Symlink(dst) => {
-                println!("  {}", format!("- symlink -> {}", dst.display()).red())
+                let _ = writeln!(out, "  {}", format!("- symlink -> {}", dst.display()).red());
             }
             Preview::Binary(size) => {
-                println!("  {}", format!("- <binary file, {size} bytes>").red())
+                let _ = writeln!(out, "  {}", format!("- <binary file, {size} bytes>").red());
             }
             Preview::TooLarge(size) => {
-                println!("  {}", format!("- <large file, {size} bytes>").red())
+                let _ = writeln!(out, "  {}", format!("- <large file, {size} bytes>").red());
             }
             Preview::Unavailable => {}
         },
@@ -166,29 +184,34 @@ fn render_file_diff(target_dir: &Path, upper_dir: &Path, change: &FileChange) {
             let new_p = read_text_preview(&upper_path);
             match (old_p, new_p) {
                 (Preview::Text(old_text), Preview::Text(new_text)) => {
-                    print_text_diff(&old_text, &new_text);
+                    print_text_diff(&mut out, &old_text, &new_text);
                 }
                 (old_other, new_other) => {
-                    println!("  - {}", old_other.describe().red());
-                    println!("  + {}", new_other.describe().green());
+                    let _ = writeln!(out, "  - {}", old_other.describe().red());
+                    let _ = writeln!(out, "  + {}", new_other.describe().green());
                 }
             }
         }
     }
 }
 
-fn print_text_diff(old: &str, new: &str) {
+fn print_text_diff(out: &mut impl Write, old: &str, new: &str) {
     let diff = TextDiff::from_lines(old, new);
     for hunk in diff.unified_diff().context_radius(3).iter_hunks() {
-        println!("{}", hunk.header().cyan());
+        if writeln!(out, "{}", hunk.header().cyan()).is_err() {
+            return;
+        }
         for change in hunk.iter_changes() {
-            match change.tag() {
-                ChangeTag::Delete => print!("{}{}", "-".red(), change.value().red()),
-                ChangeTag::Insert => print!("{}{}", "+".green(), change.value().green()),
-                ChangeTag::Equal => print!(" {}", change.value()),
+            let res = match change.tag() {
+                ChangeTag::Delete => write!(out, "{}{}", "-".red(), change.value().red()),
+                ChangeTag::Insert => write!(out, "{}{}", "+".green(), change.value().green()),
+                ChangeTag::Equal => write!(out, " {}", change.value()),
+            };
+            if res.is_err() {
+                return;
             }
-            if change.missing_newline() {
-                println!();
+            if change.missing_newline() && writeln!(out).is_err() {
+                return;
             }
         }
     }
@@ -229,14 +252,32 @@ fn read_text_preview(path: &Path) -> Preview {
     if meta.len() > MAX_DIFF_BYTES {
         return Preview::TooLarge(meta.len());
     }
-    let Ok(bytes) = fs::read(path) else {
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    else {
         return Preview::Unavailable;
     };
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return Preview::Unavailable;
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    if file
+        .take(MAX_DIFF_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return Preview::Unavailable;
+    }
+    if bytes.len() as u64 > MAX_DIFF_BYTES {
+        return Preview::TooLarge(bytes.len() as u64);
+    }
     if bytes.contains(&0) {
-        return Preview::Binary(meta.len());
+        return Preview::Binary(bytes.len() as u64);
     }
     match String::from_utf8(bytes) {
         Ok(text) => Preview::Text(text),
-        Err(_) => Preview::Binary(meta.len()),
+        Err(e) => Preview::Binary(e.as_bytes().len() as u64),
     }
 }

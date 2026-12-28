@@ -522,3 +522,125 @@ sys.exit(0 if rc == 0 else 2)
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn e2e_sigterm_in_direct_cli_mode_cleans_up_session_dir() {
+    let proj = cache_tempdir("sr-e2e-sig-proj-");
+    let scratch = cache_tempdir("sr-e2e-sig-tmp-");
+    let target = proj.path().canonicalize().unwrap();
+
+    let py = format!(
+        r#"
+import os, signal, subprocess, sys, time
+env = os.environ.copy()
+env["SAFE_RUN_TMPDIR"] = {scratch:?}
+proc = subprocess.Popen(
+    [{bin:?}, "--dir", {dir:?}, "--no-net", "--dry-run", "sleep", "30"],
+    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+)
+deadline = time.monotonic() + 3.0
+while time.monotonic() < deadline:
+    if any(n.startswith("safe-run-") for n in os.listdir({scratch:?})):
+        break
+    time.sleep(0.02)
+time.sleep(0.1)
+proc.send_signal(signal.SIGTERM)
+try:
+    proc.wait(timeout=3.0)
+except subprocess.TimeoutExpired:
+    proc.kill()
+    proc.wait()
+    sys.exit(1)
+leftovers = [n for n in os.listdir({scratch:?}) if n.startswith("safe-run-")]
+if leftovers:
+    sys.stderr.write(f"leftover session dirs: {{leftovers}}\n")
+    sys.exit(2)
+sys.exit(0)
+"#,
+        bin = bin(),
+        dir = target.to_str().unwrap(),
+        scratch = scratch.path().to_str().unwrap(),
+    );
+
+    let out = Command::new("python3")
+        .args(["-c", &py])
+        .output()
+        .expect("run python3 sigterm test");
+    assert!(
+        out.status.success(),
+        "SIGTERM must clean up session_dir (rc={:?}, stderr={})",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn e2e_broken_pipe_stdout_does_not_panic() {
+    let proj = cache_tempdir("sr-e2e-epipe-");
+    let target = proj.path().canonicalize().unwrap();
+    let script = "for i in $(seq 1 40); do echo x > f_$i.txt; done";
+
+    let py = format!(
+        r#"
+import subprocess, sys
+proc = subprocess.Popen(
+    [{bin:?}, "--dir", {dir:?}, "--no-net", "--dry-run", "sh", "-c", {script:?}],
+    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+)
+proc.stdout.readline()
+proc.stdout.close()
+_, err = proc.communicate(timeout=5.0)
+err_txt = err.decode(errors="replace")
+if "panicked" in err_txt:
+    sys.stderr.write(err_txt)
+    sys.exit(1)
+sys.exit(0)
+"#,
+        bin = bin(),
+        dir = target.to_str().unwrap(),
+        script = script,
+    );
+
+    let out = Command::new("python3")
+        .args(["-c", &py])
+        .output()
+        .expect("run python3 epipe test");
+    assert!(
+        out.status.success(),
+        "broken pipe must not panic (stderr={})",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn e2e_allow_write_under_tmp_works_with_landlock() {
+    let proj = cache_tempdir("sr-e2e-tmpw-proj-");
+    let shared_tmp = tempfile::Builder::new()
+        .prefix("sr-e2e-shared-")
+        .tempdir_in("/tmp")
+        .expect("create shared /tmp dir");
+    let target = proj.path().canonicalize().unwrap();
+    let shared_path = shared_tmp.path().canonicalize().unwrap();
+    let marker = shared_path.join("hello.txt");
+
+    let out = Command::new(bin())
+        .args([
+            "--dir",
+            target.to_str().unwrap(),
+            "-w",
+            shared_path.to_str().unwrap(),
+            "--no-net",
+            "--dry-run",
+            "sh",
+            "-c",
+            &format!("echo ok > '{}'", marker.display()),
+        ])
+        .output()
+        .expect("spawn safe-run");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "ok\n");
+}

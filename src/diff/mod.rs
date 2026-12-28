@@ -434,7 +434,13 @@ fn scan_dir(
             continue;
         }
 
-        // 3. Non-directory entry (regular file, symlink, etc.).
+        // 3. Non-directory entry (regular file or symlink).
+        // Skip ephemeral special files created inside the sandbox (sockets, FIFOs,
+        // block devices, non-whiteout char devices) so they never pollute diffs or
+        // overwrite host files during Apply.
+        if !upper_meta.is_file() && !upper_meta.file_type().is_symlink() {
+            continue;
+        }
         match lower_meta {
             None => out.push(build_change(
                 target_dir,
@@ -710,5 +716,33 @@ mod tests {
         fs::write(&b, &data).unwrap();
         let mb2 = fs::symlink_metadata(&b).unwrap();
         assert!(!entries_identical(&a, &ma, &b, &mb2).unwrap());
+    }
+
+    #[test]
+    fn skips_ephemeral_fifo_created_inside_sandbox() {
+        let host = tempfile::tempdir().unwrap();
+        let target = host.path().canonicalize().unwrap();
+
+        let mut session = OverlaySession::create(SandboxConfig {
+            target_dir: target.clone(),
+            disable_network: true,
+            enable_landlock: false,
+            hide_secrets: false,
+            extra_rw_paths: vec![],
+            strict: false,
+        })
+        .unwrap();
+        let outcome = session
+            .exec(&[
+                "sh".into(),
+                "-c".into(),
+                "mkfifo ephem.fifo && echo ok > real.txt".into(),
+            ])
+            .unwrap();
+        assert_eq!(outcome.exit_code, 0);
+
+        let cs = compute_changeset(&target, session.upper_dir()).unwrap();
+        assert_eq!(cs.changes.len(), 1);
+        assert_eq!(cs.changes[0].rel_path, Path::new("real.txt"));
     }
 }

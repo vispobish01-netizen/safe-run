@@ -60,6 +60,46 @@ pub(crate) fn render_confirm_modal(frame: &mut Frame, area: Rect, app: &AppState
     );
 }
 
+pub(crate) fn render_confirm_rollback_modal(frame: &mut Frame, area: Rect, app: &AppState) {
+    let t = &app.theme;
+    let active_changes = app.active_change_count();
+    let popup = centered_rect(58, 9, area);
+    frame.render_widget(Clear, popup);
+
+    let lines = vec![
+        Line::raw(""),
+        Line::from(vec![
+            Span::styled("  Unsaved changes : ", Style::default().fg(t.dim)),
+            Span::styled(
+                format!("{active_changes}"),
+                Style::default().fg(t.yellow).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" (will be discarded)", Style::default().fg(t.dim)),
+        ]),
+        Line::raw(""),
+        Line::from(vec![
+            Span::raw("  "),
+            Span::styled(
+                "[y / q / Enter] Discard & Exit",
+                Style::default().fg(t.red).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("   "),
+            Span::styled(
+                "[n / Esc] Stay",
+                Style::default().fg(t.green).add_modifier(Modifier::BOLD),
+            ),
+        ]),
+    ];
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(t.surface_style())
+            .wrap(Wrap { trim: false })
+            .block(t.panel_surface(" Discard Sandbox Changes? ".into(), t.yellow)),
+        popup,
+    );
+}
+
 pub(crate) fn render_audit_modal(frame: &mut Frame, area: Rect, app: &AppState) {
     let t = &app.theme;
     let popup = centered_rect(82, 18, area);
@@ -370,5 +410,12 @@ mod tests {
         });
         assert!(audit_txt.contains("zero leaked procs)"));
         assert!(audit_txt.contains("Press i / Esc to close"));
+
+        let rollback_txt = render_buffer_text(84, 26, |f| {
+            render_confirm_rollback_modal(f, f.area(), &app);
+        });
+        assert!(rollback_txt.contains("Discard Sandbox Changes?"));
+        assert!(rollback_txt.contains("[y / q / Enter] Discard & Exit"));
+        assert!(rollback_txt.contains("[n / Esc] Stay"));
     }
 }

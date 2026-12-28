@@ -13,9 +13,9 @@ jobs:
     strategy:
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
+          - target: x86_64-unknown-linux-musl
             runner: ubuntu-latest
-          - target: aarch64-unknown-linux-gnu
+          - target: aarch64-unknown-linux-musl
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     steps:
@@ -23,13 +23,35 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - name: Build release binary
+      - name: Build static release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Package tarball & checksum
         run: |
           TAG="${GITHUB_REF_NAME}"
-          ARCHIVE="safe-run-${TAG}-${{ matrix.target }}.tar.gz"
-          tar -C "target/${{ matrix.target }}/release" -czf "$ARCHIVE" safe-run
+          PKG="safe-run-${TAG}-${{ matrix.target }}"
+          ARCHIVE="${PKG}.tar.gz"
+          mkdir -p "$PKG"
+          cp "target/${{ matrix.target }}/release/safe-run" README.md LICENSE "$PKG/"
+          cat <<'EOF' > "$PKG/install.sh"
+          #!/usr/bin/env bash
+          set -euo pipefail
+          SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+          if [[ "${1:-}" == "--system" ]]; then
+            DEST_DIR="/usr/local/bin"
+            sudo install -Dm755 "$SCRIPT_DIR/safe-run" "$DEST_DIR/safe-run"
+          else
+            DEST_DIR="${PREFIX:-$HOME/.local/bin}"
+            mkdir -p "$DEST_DIR"
+            install -Dm755 "$SCRIPT_DIR/safe-run" "$DEST_DIR/safe-run"
+          fi
+          echo "[safe-run] Installed to $DEST_DIR/safe-run"
+          "$DEST_DIR/safe-run" --version
+          if [[ ":$PATH:" != *":$DEST_DIR:"* ]]; then
+            echo "Note: add $DEST_DIR to your PATH: export PATH=\"$DEST_DIR:\$PATH\""
+          fi
+          EOF
+          chmod +x "$PKG/install.sh" "$PKG/safe-run"
+          tar -czf "$ARCHIVE" "$PKG"
           sha256sum "$ARCHIVE" > "${ARCHIVE}.sha256"
       - name: Upload release assets
         uses: softprops/action-gh-release@v2

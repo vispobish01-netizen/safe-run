@@ -9,7 +9,9 @@
 | Boundary | Kernel Mechanism | Guarantee |
 | :--- | :--- | :--- |
 | **Workspace isolation** | Rootless `overlayfs` mounted directly over `target_dir` inside `CLONE_NEWNS` | Both relative (`rm a.txt`) and absolute (`rm /full/path/a.txt`) writes hit `upperdir`; host remains untouched until explicit approval. |
-| **Session privacy** | Owner-only `0700` session dir (`tempfile::Builder::permissions(0o700)`) + `SIGTERM`/`SIGHUP` graceful cleanup | Prevents other local users from reading `upperdir` on shared `/tmp` and prevents tmpfs leaks on window close. |
+| **Process & PID isolation** | `CLONE_NEWPID` + private `/proc` + `PR_SET_PDEATHSIG(SIGKILL)` | Sandboxed commands run as PID 2 under a PID 1 mini-init; when the command exits (or parent dies), the kernel atomically `SIGKILL`s every remaining background process/daemon. |
+| **PTY hangup / signal cleanup** | Direct `libc::poll` (`POLLHUP`/`POLLERR`/`POLLNVAL`) + `SIGTERM`/`SIGHUP` forwarding | Closing a terminal window exits cleanly in milliseconds (avoiding `crossterm 0.28` EOF spin) and removes scratch `session_dir` via `SessionGuard::drop`. |
+| **Session privacy** | Owner-only `0700` session dir (`tempfile::Builder::permissions(0o700)`) | Prevents other local users from reading `upperdir` on shared `/tmp`. |
 | **Host write jail** | `Landlock LSM` (`ABI::V5`) | Writes outside `target_dir`, private `/tmp`, and explicitly approved paths fail with `EACCES`. |
 | **Host credential reads** | Private bind mounts (ON by default; opt-out via `--allow-secrets`) | Masks `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.docker`, `~/.config/gh`, `~/.config/gcloud`, `~/.netrc`, `~/.git-credentials`, `~/.npmrc`, `~/.pypirc` with empty read-only stubs. |
 | **Network exfiltration** | `CLONE_NEWNET` (`--no-net` / `--strict`) | Isolated empty network namespace with zero outbound routes. |

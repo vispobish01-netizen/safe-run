@@ -125,11 +125,73 @@ fn detect_tool_name(command: &[String]) -> String {
     if matches!(first_base.as_str(), "sh" | "bash" | "zsh" | "fish" | "dash")
         && command.len() >= 3
         && command[1] == "-c"
-        && let Some(first_word) = command[2].split_whitespace().next()
+        && let Some(first_word) = skip_env_prefix(&command[2]).split_whitespace().next()
     {
         return basename(first_word);
     }
     first_base
+}
+
+/// Strips leading whitespace, `env` wrapper, and shell `KEY=VALUE` assignments so
+/// `RUST_LOG=debug cargo test` or `FOO=1 agy -p hi` still resolves the real tool profile.
+fn skip_env_prefix(script: &str) -> &str {
+    let mut rest = script.trim_start();
+    loop {
+        let Some((tok, tail)) = split_first_shell_token(rest) else {
+            return rest;
+        };
+        if tok == "env" || is_env_assignment(tok) {
+            rest = tail.trim_start();
+            continue;
+        }
+        return rest;
+    }
+}
+
+fn split_first_shell_token(s: &str) -> Option<(&str, &str)> {
+    let s = s.trim_start();
+    if s.is_empty() {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut in_quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            return Some((&s[..i], &s[i..]));
+        }
+        i += 1;
+    }
+    Some((s, ""))
+}
+
+fn is_env_assignment(tok: &str) -> bool {
+    let Some((key, _val)) = tok.split_once('=') else {
+        return false;
+    };
+    let mut chars = key.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 fn basename(s: &str) -> String {
@@ -153,17 +215,20 @@ fn inject_agy_no_server(command: &[String]) -> Option<Vec<String>> {
     }
 
     if command.len() >= 3 && command[1] == "-c" {
-        let script = command[2].trim_start();
-        let has_server_flag = script
+        let script = command[2].as_str();
+        let after_prefix = skip_env_prefix(script);
+        let prefix_len = script.len().saturating_sub(after_prefix.len());
+        let has_server_flag = after_prefix
             .split_whitespace()
             .any(|tok| tok == "--no-server" || tok == "--server");
         if !has_server_flag
-            && let Some(first_word) = script.split_whitespace().next()
+            && let Some(first_word) = after_prefix.split_whitespace().next()
             && basename(first_word) == "agy"
         {
-            let rest = &script[first_word.len()..];
+            let prefix = &script[..prefix_len];
+            let rest = &after_prefix[first_word.len()..];
             let mut out = command.to_vec();
-            out[2] = format!("{first_word} --no-server{rest}");
+            out[2] = format!("{prefix}{first_word} --no-server{rest}");
             return Some(out);
         }
     }
@@ -204,6 +269,25 @@ mod tests {
             prof3.rewritten_argv.expect("rewritten"),
             vec!["/bin/sh", "-c", "/usr/local/bin/agy --no-server\t-p hi"]
         );
+
+        let wrapped_env = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "FOO=1 BAR=\"a b\" agy -p hi".into(),
+        ];
+        let prof4 = resolve_for_command(&wrapped_env, false);
+        assert_eq!(prof4.name, Some("agy"));
+        assert_eq!(
+            prof4.rewritten_argv.expect("rewritten"),
+            vec!["/bin/sh", "-c", "FOO=1 BAR=\"a b\" agy --no-server -p hi"]
+        );
+
+        let cargo_env = vec![
+            "/bin/bash".into(),
+            "-c".into(),
+            "RUST_LOG=debug cargo test".into(),
+        ];
+        assert_eq!(resolve_for_command(&cargo_env, false).name, Some("cargo"));
     }
 
     #[test]

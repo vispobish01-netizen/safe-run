@@ -71,6 +71,7 @@ pub(crate) fn render(frame: &mut Frame, app: &AppState) {
     match app.modal {
         Modal::Help => popups::render_help_modal(frame, area, t),
         Modal::ConfirmApply => popups::render_confirm_modal(frame, area, app),
+        Modal::ConfirmRollback => popups::render_confirm_rollback_modal(frame, area, app),
         Modal::Audit => popups::render_audit_modal(frame, area, app),
         Modal::None => {}
     }

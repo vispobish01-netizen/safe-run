@@ -95,7 +95,11 @@ pub fn run() -> Result<i32> {
     if cli.dry_run {
         print_summary(&changeset);
         if !changeset.is_empty() {
-            println!("{}", "Dry-run mode: all changes discarded.".cyan());
+            let _ = writeln!(
+                io::stdout(),
+                "{}",
+                "Dry-run mode: all changes discarded.".cyan()
+            );
         }
         return Ok(exit_code);
     }
@@ -166,7 +170,8 @@ pub fn run() -> Result<i32> {
                 break;
             }
             ApplyDecision::Rollback => {
-                println!(
+                let _ = writeln!(
+                    io::stdout(),
                     "{}",
                     "Changes discarded (host directory untouched).".yellow()
                 );
@@ -191,7 +196,8 @@ fn apply_with_undo_backup(
     let history_root = history::default_history_root()?;
     let snap = history::record_snapshot(&history_root, target_dir, changeset)?;
     apply_changes(target_dir, upper_dir, changeset)?;
-    println!(
+    let _ = writeln!(
+        io::stdout(),
         "{} Applied {} change(s) (snapshot {} saved — run `safe-run undo` to revert).",
         "[safe-run]".green().bold(),
         changeset.changes.len(),
@@ -203,7 +209,8 @@ fn apply_with_undo_backup(
 fn run_undo(target_dir: &Path) -> Result<i32> {
     let history_root = history::default_history_root()?;
     let restored = history::undo_latest(&history_root, target_dir)?;
-    println!(
+    let _ = writeln!(
+        io::stdout(),
         "{} Reverted snapshot {} ({} entry/entries restored in {}).",
         "[safe-run]".green().bold(),
         restored.id,
@@ -216,27 +223,35 @@ fn run_undo(target_dir: &Path) -> Result<i32> {
 fn run_history(target_dir: &Path) -> Result<i32> {
     let history_root = history::default_history_root()?;
     let snaps = history::list_snapshots(&history_root, target_dir)?;
+    let mut out = io::stdout().lock();
     if snaps.is_empty() {
-        println!(
+        let _ = writeln!(
+            out,
             "{} No undo snapshots stored for {}.",
             "[safe-run]".dimmed(),
             target_dir.display()
         );
         return Ok(0);
     }
-    println!(
+    let _ = writeln!(
+        out,
         "{} {} snapshot(s) for {} (newest first):",
         "[safe-run]".cyan().bold(),
         snaps.len(),
         target_dir.display()
     );
     for snap in snaps {
-        println!(
+        if writeln!(
+            out,
             "  {}  ({} entries · unix:{})",
             snap.id.bold(),
             snap.entry_count,
             snap.timestamp_secs
-        );
+        )
+        .is_err()
+        {
+            break;
+        }
     }
     Ok(0)
 }

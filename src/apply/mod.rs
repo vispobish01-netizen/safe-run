@@ -2,10 +2,11 @@ use crate::diff::{ChangeKind, ChangeSet};
 use crate::error::{Result, SafeRunError};
 use crate::sandbox::remove_dir_all_force;
 use owo_colors::OwoColorize;
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{self, IsTerminal, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static SYMLINK_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -53,12 +54,47 @@ pub fn prompt_decision(target_dir: &Path) -> Result<ApplyDecision> {
     }
 }
 
-/// Validates all relative paths and symlink-ancestor invariants across `changeset`
-/// before any snapshot is written or any host path is mutated.
+/// Validates all relative paths, symlink-ancestor invariants, and parent-type
+/// compatibility across `changeset` before any snapshot is written or any host path
+/// is mutated.
 pub(crate) fn validate_changeset(target_dir: &Path, changeset: &ChangeSet) -> Result<()> {
+    let type_changed_to_dir: HashSet<&Path> = changeset
+        .changes
+        .iter()
+        .filter(|c| c.is_dir && c.kind == ChangeKind::TypeChanged)
+        .map(|c| c.rel_path.as_path())
+        .collect();
+
     for change in &changeset.changes {
         validate_rel_path(&change.rel_path)?;
         assert_no_symlink_ancestors(target_dir, &change.rel_path)?;
+
+        if matches!(
+            change.kind,
+            ChangeKind::Added | ChangeKind::Modified | ChangeKind::TypeChanged
+        ) {
+            let comps: Vec<_> = change.rel_path.components().collect();
+            let mut rel_anc = PathBuf::new();
+            for comp in comps.iter().take(comps.len().saturating_sub(1)) {
+                rel_anc.push(comp);
+                if type_changed_to_dir.contains(rel_anc.as_path()) {
+                    continue;
+                }
+                let host_anc = target_dir.join(&rel_anc);
+                if let Ok(meta) = fs::symlink_metadata(&host_anc)
+                    && !meta.is_dir()
+                {
+                    return Err(SafeRunError::Io(io::Error::new(
+                        io::ErrorKind::NotADirectory,
+                        format!(
+                            "cannot apply {} because parent {} is not a directory on host (re-select parent directory change)",
+                            change.rel_path.display(),
+                            rel_anc.display()
+                        ),
+                    )));
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -274,7 +310,7 @@ pub(crate) fn assert_no_symlink_ancestors(target_dir: &Path, rel: &Path) -> Resu
         return Ok(());
     }
 
-    for comp in &comps[..comps.len() - 1] {
+    for comp in comps.iter().take(comps.len().saturating_sub(1)) {
         cur.push(comp);
         if let Ok(meta) = fs::symlink_metadata(&cur)
             && meta.file_type().is_symlink()
@@ -484,5 +520,55 @@ mod tests {
         let err = apply_changes(&target, upper.path(), &changeset).unwrap_err();
         assert!(matches!(err, SafeRunError::PathEscape(_)));
         assert!(!outside.path().join("pwned.txt").exists());
+    }
+
+    #[test]
+    fn validate_changeset_rejects_child_under_host_regular_file_unless_type_changed() {
+        let host = tempfile::tempdir().unwrap();
+        let target = host.path().canonicalize().unwrap();
+        fs::write(target.join("foo"), "regular file").unwrap();
+
+        let child_only = ChangeSet {
+            changes: vec![crate::diff::FileChange {
+                rel_path: "foo/child.txt".into(),
+                kind: ChangeKind::Added,
+                is_dir: false,
+                is_ignored: false,
+                risk: crate::diff::RiskLevel::Low,
+                risk_reason: "new entry",
+                lines_added: 1,
+                lines_removed: 0,
+                size_delta: 2,
+            }],
+        };
+        assert!(validate_changeset(&target, &child_only).is_err());
+
+        let with_parent_swap = ChangeSet {
+            changes: vec![
+                crate::diff::FileChange {
+                    rel_path: "foo".into(),
+                    kind: ChangeKind::TypeChanged,
+                    is_dir: true,
+                    is_ignored: false,
+                    risk: crate::diff::RiskLevel::High,
+                    risk_reason: "type replaced",
+                    lines_added: 0,
+                    lines_removed: 0,
+                    size_delta: 0,
+                },
+                crate::diff::FileChange {
+                    rel_path: "foo/child.txt".into(),
+                    kind: ChangeKind::Added,
+                    is_dir: false,
+                    is_ignored: false,
+                    risk: crate::diff::RiskLevel::Low,
+                    risk_reason: "new entry",
+                    lines_added: 1,
+                    lines_removed: 0,
+                    size_delta: 2,
+                },
+            ],
+        };
+        assert!(validate_changeset(&target, &with_parent_swap).is_ok());
     }
 }

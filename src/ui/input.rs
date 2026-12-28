@@ -51,6 +51,14 @@ pub(crate) fn handle_key(
             }
             return InputAction::Continue;
         }
+        Modal::ConfirmRollback => {
+            match key.code {
+                KeyCode::Char('y' | 'q') | KeyCode::Enter => return InputAction::Rollback,
+                KeyCode::Char('n') | KeyCode::Esc => app.modal = Modal::None,
+                _ => {}
+            }
+            return InputAction::Continue;
+        }
         Modal::None => {}
     }
 
@@ -123,7 +131,7 @@ pub(crate) fn handle_key(
                     let trimmed = raw.trim().to_string();
                     app.input_mode = InputMode::Normal;
                     if !trimmed.is_empty() {
-                        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+                        let shell = resolve_shell();
                         return InputAction::RunInSandbox {
                             argv: vec![shell, "-c".into(), trimmed.clone()],
                             label: trimmed,
@@ -156,7 +164,16 @@ pub(crate) fn handle_key(
 
     // 4. Normal mode keyboard-first shortcuts.
     match key.code {
-        KeyCode::Char('q') | KeyCode::Esc => return InputAction::Rollback,
+        KeyCode::Esc => {
+            if !app.filter_query.is_empty() {
+                app.filter_query.clear();
+                app.rebuild_views();
+                app.status_toast = Some("Filter cleared.".into());
+            } else {
+                return request_rollback(app);
+            }
+        }
+        KeyCode::Char('q') => return request_rollback(app),
         KeyCode::Char('?') => app.modal = Modal::Help,
         KeyCode::Char('i' | 'H') => app.modal = Modal::Audit,
         KeyCode::Char('I') => {
@@ -179,7 +196,7 @@ pub(crate) fn handle_key(
             app.input_mode = InputMode::RunCommand;
         }
         KeyCode::Char('$') => {
-            let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+            let shell = resolve_shell();
             return InputAction::RunInSandbox {
                 label: format!("{shell} (interactive shell)"),
                 argv: vec![shell],
@@ -273,7 +290,15 @@ pub(crate) fn handle_key(
                 }
                 app.rebuild_views();
             } else if let Some(idx) = app.current_change_idx() {
-                app.selected[idx] = !app.selected[idx];
+                let new_state = !app.selected[idx];
+                app.selected[idx] = new_state;
+                if !new_state
+                    && app.changes[idx].is_dir
+                    && app.changes[idx].kind == ChangeKind::TypeChanged
+                {
+                    let dir_rel = app.changes[idx].rel_path.clone();
+                    deselect_dependent_children(app, &dir_rel);
+                }
             }
         }
         KeyCode::Char('a') => {
@@ -288,11 +313,18 @@ pub(crate) fn handle_key(
         }
         KeyCode::Char('x') => {
             let mut dropped = 0;
+            let mut dropped_type_dirs = Vec::new();
             for (i, ch) in app.changes.iter().enumerate() {
                 if ch.risk == RiskLevel::High && app.selected[i] {
                     app.selected[i] = false;
                     dropped += 1;
+                    if ch.is_dir && ch.kind == ChangeKind::TypeChanged {
+                        dropped_type_dirs.push(ch.rel_path.clone());
+                    }
                 }
+            }
+            for dir_rel in dropped_type_dirs {
+                deselect_dependent_children(app, &dir_rel);
             }
             app.status_toast = Some(format!("Deselected {dropped} high-risk item(s)."));
         }
@@ -343,6 +375,23 @@ pub(crate) fn handle_key(
     InputAction::Continue
 }
 
+fn request_rollback(app: &mut AppState) -> InputAction {
+    if app.active_change_count() > 0 {
+        app.modal = Modal::ConfirmRollback;
+        InputAction::Continue
+    } else {
+        InputAction::Rollback
+    }
+}
+
+fn deselect_dependent_children(app: &mut AppState, dir_rel: &Path) {
+    for (j, child) in app.changes.iter().enumerate() {
+        if child.rel_path != dir_rel && child.rel_path.starts_with(dir_rel) {
+            app.selected[j] = false;
+        }
+    }
+}
+
 fn request_apply(app: &mut AppState) -> InputAction {
     let (total, deletions, high_risk) = app.selected_risk_summary();
     if total == 0 {
@@ -374,7 +423,7 @@ fn execute_palette_command(
 
     match cmd.as_str() {
         "apply" | "w" | "wq" => return request_apply(app),
-        "rollback" | "q" | "quit" | "discard" => return InputAction::Rollback,
+        "rollback" | "q" | "q!" | "quit" | "discard" => return InputAction::Rollback,
         "audit" | "info" => app.modal = Modal::Audit,
         "ignored" => {
             app.hide_ignored = !app.hide_ignored;
@@ -392,7 +441,7 @@ fn execute_palette_command(
             app.diff_scroll = 0;
         }
         "shell" => {
-            let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+            let shell = resolve_shell();
             return InputAction::RunInSandbox {
                 label: format!("{shell} (interactive shell)"),
                 argv: vec![shell],
@@ -403,7 +452,7 @@ fn execute_palette_command(
             if rest.is_empty() {
                 app.status_toast = Some("Usage: :run <command>".into());
             } else {
-                let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+                let shell = resolve_shell();
                 return InputAction::RunInSandbox {
                     argv: vec![shell, "-c".into(), rest.to_string()],
                     label: rest.to_string(),
@@ -412,10 +461,17 @@ fn execute_palette_command(
             }
         }
         "drop-high" => {
+            let mut dropped_type_dirs = Vec::new();
             for (i, ch) in app.changes.iter().enumerate() {
                 if ch.risk == RiskLevel::High {
                     app.selected[i] = false;
+                    if ch.is_dir && ch.kind == ChangeKind::TypeChanged {
+                        dropped_type_dirs.push(ch.rel_path.clone());
+                    }
                 }
+            }
+            for dir_rel in dropped_type_dirs {
+                deselect_dependent_children(app, &dir_rel);
             }
             app.status_toast = Some("Deselected all high-risk items.".into());
         }
@@ -495,11 +551,21 @@ const TERMINAL_EDITOR_FALLBACKS: &[&str] = &["nvim", "vim", "hx", "helix", "micr
 /// Priority: `SAFE_RUN_EDITOR` -> `VISUAL` -> `EDITOR` -> first installed terminal editor.
 /// Skips IPC GUI editors (`code`, `zed`, `subl`, etc.) that would open files in a host
 /// window outside the sandbox mount namespace.
+pub(crate) fn resolve_shell() -> String {
+    let raw = std::env::var("SHELL").ok();
+    resolve_shell_from_spec(raw.as_deref())
+}
+
+pub(crate) fn resolve_shell_from_spec(spec: Option<&str>) -> String {
+    spec.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| "/bin/sh".to_string(), String::from)
+}
+
 pub(crate) fn resolve_sandbox_editor() -> (Vec<String>, Option<String>) {
-    let raw = std::env::var("SAFE_RUN_EDITOR")
-        .or_else(|_| std::env::var("VISUAL"))
-        .or_else(|_| std::env::var("EDITOR"))
-        .ok();
+    let raw = ["SAFE_RUN_EDITOR", "VISUAL", "EDITOR"]
+        .into_iter()
+        .find_map(|var| std::env::var(var).ok().filter(|v| !v.trim().is_empty()));
     resolve_editor_from_spec(raw.as_deref())
 }
 
@@ -576,5 +642,18 @@ mod tests {
                 .expect("should warn about GUI editor fallback")
                 .contains("Skipped GUI editor 'code'")
         );
+    }
+
+    #[test]
+    fn empty_shell_and_editor_specs_fall_back_safely() {
+        assert_eq!(resolve_shell_from_spec(Some("")), "/bin/sh");
+        assert_eq!(resolve_shell_from_spec(Some("   ")), "/bin/sh");
+        assert_eq!(resolve_shell_from_spec(None), "/bin/sh");
+        assert_eq!(resolve_shell_from_spec(Some("/bin/zsh")), "/bin/zsh");
+
+        let (argv, notice) = resolve_editor_from_spec(Some("   "));
+        assert_eq!(argv.len(), 1);
+        assert!(!argv[0].trim().is_empty());
+        assert!(notice.is_none());
     }
 }

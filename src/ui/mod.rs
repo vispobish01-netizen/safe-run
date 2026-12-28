@@ -22,7 +22,7 @@ use owo_colors::OwoColorize;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use state::AppState;
-use std::io::{self, IsTerminal, Stdout};
+use std::io::{self, IsTerminal, Stdout, Write};
 use std::path::Path;
 use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -99,7 +99,10 @@ impl TerminalGuard {
     fn enter() -> io::Result<Self> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
-        execute!(stdout, EnterAlternateScreen)?;
+        if let Err(err) = execute!(stdout, EnterAlternateScreen) {
+            let _ = disable_raw_mode();
+            return Err(err);
+        }
 
         // Install panic cleanup hook exactly once (avoid stacking hooks across `!`/`$`/`e` turns).
         PANIC_HOOK_INSTALLED.call_once(|| {
@@ -112,7 +115,14 @@ impl TerminalGuard {
         });
 
         let backend = CrosstermBackend::new(stdout);
-        let terminal = Terminal::new(backend)?;
+        let terminal = match Terminal::new(backend) {
+            Ok(t) => t,
+            Err(err) => {
+                let _ = disable_raw_mode();
+                let _ = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
+                return Err(err);
+            }
+        };
         Ok(Self {
             terminal: Some(terminal),
         })
@@ -319,7 +329,8 @@ pub fn run_tui<S: SandboxSession>(
                         } => {
                             // Cleanly leave alternate screen so the sandboxed agent/shell gets real TTY.
                             drop(guard.take());
-                            eprintln!(
+                            let _ = writeln!(
+                                io::stderr(),
                                 "{} running inside sandbox: {}",
                                 "[safe-run]".cyan().bold(),
                                 label
@@ -348,7 +359,10 @@ pub fn run_tui<S: SandboxSession>(
                                 }
                             }
 
-                            if TERMINATE_REQUESTED.load(Ordering::Relaxed) || tty_disconnected() {
+                            if TERMINATE_REQUESTED.load(Ordering::Relaxed)
+                                || crate::sandbox::overlay::exec_terminated_by_signal()
+                                || tty_disconnected()
+                            {
                                 return Ok(TuiOutcome::Rollback {
                                     exit_code: app.meta.exit_code,
                                 });
@@ -669,5 +683,124 @@ mod tests {
             None,
         );
         assert_eq!(app.sidebar_mode, SidebarMode::Changes);
+    }
+
+    #[test]
+    fn esc_clears_filter_and_quit_confirms_rollback_only_when_unsaved_changes_exist() {
+        let mut app = sample_state();
+        let dummy = Path::new("/tmp");
+        app.filter_query = "new".into();
+        app.rebuild_views();
+
+        // Esc with active filter clears filter without exiting or prompting rollback.
+        assert_eq!(
+            input::handle_key(&mut app, key(KeyCode::Esc), dummy, dummy),
+            InputAction::Continue
+        );
+        assert!(app.filter_query.is_empty());
+        assert_eq!(app.modal, Modal::None);
+
+        // `q` with active unsaved changes opens ConfirmRollback modal.
+        assert_eq!(
+            input::handle_key(&mut app, key(KeyCode::Char('q')), dummy, dummy),
+            InputAction::Continue
+        );
+        assert_eq!(app.modal, Modal::ConfirmRollback);
+
+        // `n` cancels back to cockpit.
+        assert_eq!(
+            input::handle_key(&mut app, key(KeyCode::Char('n')), dummy, dummy),
+            InputAction::Continue
+        );
+        assert_eq!(app.modal, Modal::None);
+
+        // `Esc` -> ConfirmRollback -> `y` confirms rollback.
+        assert_eq!(
+            input::handle_key(&mut app, key(KeyCode::Esc), dummy, dummy),
+            InputAction::Continue
+        );
+        assert_eq!(app.modal, Modal::ConfirmRollback);
+        assert_eq!(
+            input::handle_key(&mut app, key(KeyCode::Char('y')), dummy, dummy),
+            InputAction::Rollback
+        );
+
+        // With 0 active changes, `q` rolls back immediately without prompting.
+        app.changes.clear();
+        app.selected.clear();
+        app.rebuild_views();
+        app.modal = Modal::None;
+        assert_eq!(
+            input::handle_key(&mut app, key(KeyCode::Char('q')), dummy, dummy),
+            InputAction::Rollback
+        );
+    }
+
+    #[test]
+    fn deselecting_type_changed_dir_deselects_dependent_children() {
+        let mut app = sample_state();
+        let dummy = Path::new("/tmp");
+        app.changes = vec![
+            FileChange {
+                rel_path: "swap".into(),
+                kind: ChangeKind::TypeChanged,
+                is_dir: true,
+                is_ignored: false,
+                risk: RiskLevel::High,
+                risk_reason: "type replaced",
+                lines_added: 0,
+                lines_removed: 0,
+                size_delta: 0,
+            },
+            FileChange {
+                rel_path: "swap/child.txt".into(),
+                kind: ChangeKind::Added,
+                is_dir: false,
+                is_ignored: false,
+                risk: RiskLevel::Low,
+                risk_reason: "new entry",
+                lines_added: 1,
+                lines_removed: 0,
+                size_delta: 5,
+            },
+        ];
+        app.selected = vec![true, true];
+        app.rebuild_views();
+
+        // Cursor starts on High-risk `swap` directory; pressing `x` deselects it and its child.
+        input::handle_key(&mut app, key(KeyCode::Char('x')), dummy, dummy);
+        assert_eq!(app.selected, vec![false, false]);
+
+        // Re-select both and test Space toggle as well.
+        app.selected = vec![true, true];
+        input::handle_key(&mut app, key(KeyCode::Char(' ')), dummy, dummy);
+        assert_eq!(app.selected, vec![false, false]);
+    }
+
+    #[test]
+    fn raw_patch_emits_no_newline_marker() {
+        let lower = tempfile::tempdir().unwrap();
+        let upper = tempfile::tempdir().unwrap();
+        std::fs::write(upper.path().join("no_nl.txt"), "hello").unwrap();
+
+        let change = FileChange {
+            rel_path: "no_nl.txt".into(),
+            kind: ChangeKind::Added,
+            is_dir: false,
+            is_ignored: false,
+            risk: RiskLevel::Low,
+            risk_reason: "new entry",
+            lines_added: 1,
+            lines_removed: 0,
+            size_delta: 5,
+        };
+        let preview = state::build_diff_preview(lower.path(), upper.path(), &change);
+        assert!(
+            preview
+                .raw_patch
+                .contains("+hello\n\\ No newline at end of file\n"),
+            "raw_patch was: {}",
+            preview.raw_patch
+        );
     }
 }
