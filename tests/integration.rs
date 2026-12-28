@@ -265,7 +265,7 @@ fn e2e_special_chars_in_paths_binary_files_and_utf8_filenames() {
 
     let script = r#"
         set -e
-        printf '\x00\x01\x02\xffbinary' > blob.bin
+        printf '\000\001\002\377binary' > blob.bin
         echo 'سلام دنیا' > 'تست فایل.txt'
         : > empty.txt
     "#;

@@ -31,7 +31,7 @@ jobs:
         run: |
           BIN="target/${{ matrix.target }}/release/safe-run"
           file "$BIN"
-          file "$BIN" | grep -qi "statically linked"
+          file "$BIN" | grep -qEi "statically linked|static-pie linked"
       - name: Package tarball & checksum
         run: |
           TAG="${GITHUB_REF_NAME}"
