@@ -1,13 +1,12 @@
 use clap::Parser;
 use std::path::PathBuf;
 
-/// Zero-config rootless Linux sandbox cockpit with instant behavioral diff,
-/// project explorer, multi-turn command execution, and rollback.
+/// Rootless Linux sandbox cockpit with OverlayFS diffing, Landlock confinement, and undo.
 ///
 /// Examples:
 ///   safe-run                                       # Open Sandbox Cockpit on current dir
 ///   safe-run --no-net cargo fmt                    # Run command & review changes
-///   safe-run claude                                # Sandbox an AI coding agent (zero-config)
+///   safe-run claude                                # Sandbox an AI coding agent
 #[derive(Debug, Parser)]
 #[command(
     name = "safe-run",

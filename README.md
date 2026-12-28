@@ -1,5 +1,9 @@
 # safe-run
 
+[![CI](https://github.com/vispobish01-netizen/safe-run/actions/workflows/ci.yml/badge.svg)](https://github.com/vispobish01-netizen/safe-run/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/vispobish01-netizen/safe-run)](https://github.com/vispobish01-netizen/safe-run/releases)
+[![License](https://img.shields.io/github/license/vispobish01-netizen/safe-run)](LICENSE)
+
 Rootless Linux sandbox cockpit with OverlayFS diffing, Landlock write confinement, secret masking, and pre-apply undo snapshots. Built for running AI coding agents and risky commands without `sudo`, Docker, or copying repositories.
 
 ```bash
@@ -31,20 +35,48 @@ safe-run undo         # Revert the most recent applied session
 
 ## Install
 
-### Prebuilt static binary (`x86_64` / `aarch64`)
-
-Download `safe-run-v*-linux-musl.tar.gz` from [GitHub Releases](https://github.com/vispobish01-netizen/safe-run/releases):
+### Prebuilt static binary (`x86_64` / `aarch64`, no `glibc` dependency)
 
 ```bash
-tar -xzf safe-run-*.tar.gz && ./safe-run-*/install.sh
+TAG="v0.1.0"
+ARCH="$(uname -m)" # x86_64 or aarch64
+PKG="safe-run-${TAG}-${ARCH}-unknown-linux-musl"
+URL="https://github.com/vispobish01-netizen/safe-run/releases/download/${TAG}"
+
+curl -fsSLO "${URL}/${PKG}.tar.gz" -fsSLO "${URL}/${PKG}.tar.gz.sha256"
+sha256sum -c "${PKG}.tar.gz.sha256"
+tar -xzf "${PKG}.tar.gz"
+./"${PKG}"/install.sh          # installs to ~/.local/bin (pass --system for /usr/local/bin)
+```
+
+### Cargo (from Git)
+
+```bash
+cargo install --git https://github.com/vispobish01-netizen/safe-run
 ```
 
 ### Build from source
 
 ```bash
-./install.sh
-# or
-cargo install --path .
+git clone https://github.com/vispobish01-netizen/safe-run.git
+cd safe-run
+./install.sh                   # installs to ${PREFIX:-$HOME/.local}/bin
+```
+
+### Arch Linux (`PKGBUILD`)
+
+```bash
+git clone https://github.com/vispobish01-netizen/safe-run.git
+cd safe-run
+makepkg -si
+```
+
+### Uninstall
+
+```bash
+rm -f ~/.local/bin/safe-run    # or /usr/local/bin/safe-run if installed with --system
+# optional: remove undo snapshots and theme configuration
+rm -rf ~/.local/share/safe-run ~/.config/safe-run
 ```
 
 ## Usage
@@ -59,6 +91,34 @@ safe-run --theme tokyo-night   # Select a built-in TUI theme
 safe-run history               # List undo snapshots for --dir
 safe-run undo                  # Revert the latest applied snapshot for --dir
 ```
+
+### Common Workflows
+
+- **AI coding agents (`agy`, `claude`, `opencode`, `codex`, `gemini`)**: run `safe-run <agent>` inside a repository. Host secrets stay masked by default, writes outside the workspace are restricted by Landlock (aside from tool-scoped state paths), and you review every file before applying.
+- **Untrusted scripts**: run `safe-run --strict --dry-run sh script.sh` to disable networking and automatic tool profiles, inspect the behavioral diff and risk flags, and discard everything on exit.
+- **Multi-turn cockpit session**: launch `safe-run`, run sequential commands with `!`, open a shell with `$`, edit a file with `e`, export a `git apply`-compatible patch via `:export changes.patch`, and press `Enter` to apply only checked files.
+- **Post-apply recovery**: run `safe-run history` to list stored `0700` pre-apply snapshots for `--dir`, and `safe-run undo` to revert the most recent one.
+
+### Flags & Environment Variables
+
+| Option | Description |
+| :--- | :--- |
+| `-d`, `--dir <DIR>` | Directory to isolate and protect (default: `.`) |
+| `--no-net` | Disable network access inside the sandbox (`CLONE_NEWNET`) |
+| `--strict` | Enable `--no-net`, keep secrets masked, and disable automatic per-tool write profiles |
+| `-w`, `--allow-write <PATH>` | Additional host path allowed for Landlock write access (repeatable) |
+| `--allow-secrets` | Expose host credential paths instead of masking them |
+| `--no-landlock` | Disable Landlock filesystem confinement (debugging or older kernels) |
+| `--theme <THEME>` | TUI color theme: `auto`, `midnight`, `tokyo-night`, `catppuccin`, `terminal-ansi` |
+| `-y`, `--yes` | Apply changes without interactive confirmation (conflicts with `--dry-run`) |
+| `--dry-run` | Show diff and always discard changes (conflicts with `--yes`) |
+| `--plain` | Disable the interactive TUI and emit line-oriented output |
+
+| Environment variable | Description |
+| :--- | :--- |
+| `SAFE_RUN_TMPDIR` | Override the scratch directory used for `overlayfs` `upperdir`/`workdir` |
+| `SAFE_RUN_EDITOR` | Override the terminal editor launched by `e` inside the cockpit |
+| `PREFIX` | Override the install prefix used by `install.sh` (default: `$HOME/.local` for source, `$HOME/.local/bin` for release tarball) |
 
 ## Keybindings
 
@@ -102,3 +162,4 @@ In default `auto` mode, `safe-run` checks in order:
 
 - [Architecture](docs/ARCHITECTURE.md)
 - [Security Model](docs/SECURITY.md)
+- [Changelog](CHANGELOG.md)

@@ -1,7 +1,7 @@
 pkgname=safe-run
 pkgver=0.1.0
 pkgrel=1
-pkgdesc="Zero-config rootless Linux sandbox cockpit with instant behavioral diff, Risk Radar, and undo for AI agents and scripts"
+pkgdesc="Rootless Linux sandbox cockpit with OverlayFS diffing, Landlock confinement, and undo"
 arch=('x86_64' 'aarch64')
 url="https://github.com/vispobish01-netizen/safe-run"
 license=('MIT')
