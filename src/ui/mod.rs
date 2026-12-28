@@ -143,8 +143,8 @@ impl Drop for TerminalGuard {
     fn drop(&mut self) {
         if let Some(mut term) = self.terminal.take() {
             if tty_disconnected() {
-                // Avoid `ratatui::Terminal::drop` calling `eprintln!` on a hung-up PTY stderr
-                // (which panics with EIO) — the controlling terminal is already gone.
+                // Avoid `ratatui::Terminal::drop` writing to a hung-up PTY stderr
+                // (which panics with EIO); the controlling terminal is already closed.
                 std::mem::forget(term);
                 return;
             }
@@ -497,7 +497,7 @@ mod tests {
     fn hides_and_unchecks_build_artifacts_by_default_and_toggles_with_shift_i() {
         let mut app = sample_state();
         let dummy = Path::new("/tmp");
-        // 3 total changes, 1 is ignored (`target/debug/...`) -> hidden & unchecked by default!
+        // 3 total changes, 1 is ignored (`target/debug/...`), so hidden and unchecked by default.
         assert_eq!(app.visible.len(), 2);
         assert_eq!(app.selected_count(), 2);
         assert_eq!(app.ignored_count(), 1);
@@ -553,7 +553,7 @@ mod tests {
         }
         assert_eq!(app.diff_scroll, 3);
 
-        // Switching to split (only 2 rows) must clamp diff_scroll down to 1!
+        // Switching to split (2 rows) clamps diff_scroll down to 1.
         input::handle_key(&mut app, key(KeyCode::Char('v')), dummy, dummy);
         assert_eq!(app.diff_mode, DiffViewMode::SideBySide);
         assert_eq!(app.diff_scroll, 1);

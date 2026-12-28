@@ -25,7 +25,7 @@ pub struct SandboxConfig {
 }
 
 /// RAII guard for a sandbox session directory (`upper/`, `work/`, `tmp/`).
-/// Guarantees cleanup on Drop — including `overlayfs`'s `0000`-mode `work/work` dir.
+/// Removes the directory on drop, including `overlayfs`'s `0000`-mode `work/work`.
 #[derive(Debug)]
 pub struct SessionGuard {
     session_dir: PathBuf,

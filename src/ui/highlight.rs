@@ -1,7 +1,4 @@
-//! Zero-dependency, theme-harmonized lexical syntax highlighter.
-//! Maps tokens directly onto the active `Theme` palette (`accent`, `cyan`, `green`,
-//! `yellow`, `red`, `dim`, `fg`) so code previews always match the active terminal/Omarchy
-//! theme with zero binary bloat and sub-millisecond rendering.
+//! Lexical syntax highlighter mapped onto the active `Theme` palette.
 
 use crate::ui::theme::Theme;
 use ratatui::style::{Modifier, Style};

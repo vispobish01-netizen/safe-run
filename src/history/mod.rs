@@ -507,7 +507,7 @@ mod tests {
         assert!(!target.join("delete.txt").exists());
         assert!(target.join("newdir/x.txt").exists());
 
-        // Undo must restore every single byte and remove newly created files/dirs!
+        // Undo must restore original bytes and remove newly created files/dirs.
         let restored = undo_latest(hist.path(), &target).expect("undo");
         assert_eq!(restored.id, snap.id);
         assert_eq!(

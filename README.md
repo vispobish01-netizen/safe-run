@@ -1,45 +1,39 @@
 # safe-run
 
-**Linux-native, zero-config rootless sandbox cockpit with instant behavioral diff, Risk Radar, multi-turn verification, and one-command undo — built for AI coding agents and risky shell commands.**
-
-No `sudo`. No Docker. No copying your 50 GB repository. Single **1.5 MB** Rust binary.
+Rootless Linux sandbox cockpit with OverlayFS diffing, Landlock write confinement, secret masking, and pre-apply undo snapshots. Built for running AI coding agents and risky commands without `sudo`, Docker, or copying repositories.
 
 ```bash
-safe-run              # Open interactive Sandbox Cockpit (OverlayFS + Landlock + Secret Masking ON)
-safe-run agy          # Zero-config AI agent sandbox (also supports claude, opencode, codex, gemini)
-safe-run undo         # Revert even AFTER pressing Apply!
+safe-run              # Open interactive cockpit on the current directory
+safe-run agy          # Sandbox an AI agent (also claude, opencode, codex, gemini)
+safe-run undo         # Revert the most recent applied session
 ```
 
-![safe-run Behavioral Diff & Risk Radar](docs/assets/cockpit-diff.jpg)
+![safe-run Behavioral Diff and Risk Radar](docs/assets/cockpit-diff.jpg)
 
-![safe-run Full Project Tree & Syntax Highlighting](docs/assets/cockpit-tree.jpg)
+![safe-run Project Tree and Syntax Highlighting](docs/assets/cockpit-tree.jpg)
 
-## Why `safe-run`?
+## Features
 
-- **0ms Snapshot (`Rootless Self-OverlayFS`)**: Mounts `overlayfs` directly over your target directory inside a private `CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID` namespace (with private `/proc` and automatic teardown of all background child processes on exit). Both relative and absolute paths hit the overlay while your real directory stays untouched.
-- **Kernel-Enforced Write Jail (`Landlock LSM`)**: Blocks any write outside your workspace and private `/tmp` (`~/.bashrc`, `~/.ssh`, etc.) directly in the Linux kernel (`EACCES`).
-- **Network Kill-Switch (`--no-net`)**: Drops the child into an isolated `CLONE_NEWNET` namespace.
-- **Credential Masking (ON by default)**: Bind-mounts empty read-only stubs over `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.netrc`, and more so agents cannot read your host secrets (pass `--allow-secrets` only when explicitly needed).
-- **Keyboard-First Power-User TUI**:
-  - **Risk Radar**: Automatically surfaces deletions, sensitive configs (`Cargo.toml`, `package.json`, `.env*`, `.github/`, `*.sh`), symlinks, and added executable bits at the top.
-  - **Selective Apply (`Space` / `x`)**: Approve individual files, drop all `[HIGH]` risk items in one keystroke (`x`), or export a `.patch` (`:export`).
-  - **Split & Unified Diff (`v`)**, live filter (`/`), Vim Command Palette (`:`), Sandbox Security Audit Inspector (`i`), OSC 52 clipboard (`c`), and adaptive themes (`t`).
-- **Safe Atomic Apply & 0ms Rollback**: Enforces traversal checks, symlink-ancestor checks, `O_NOFOLLOW | O_NONBLOCK`, and atomic temp-file `rename`.
+- **Self-OverlayFS isolation**: Mounts `overlayfs` directly over the target directory inside `CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID` (with private `/proc` and automatic teardown of background child processes on exit). Both relative and absolute writes hit `upperdir`; the host directory stays untouched until you apply changes.
+- **Landlock write confinement (`ABI::V5`)**: Restricts writes to the target directory, private `/tmp`, explicitly passed `--allow-write` paths, and tool-scoped profiles (disabled under `--strict`).
+- **Default-on credential masking**: Bind-mounts empty read-only stubs over `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.docker`, `~/.config/gh`, `~/.config/gcloud`, `~/.netrc`, `~/.git-credentials`, `~/.npmrc`, and `~/.pypirc`. Opt out with `--allow-secrets`.
+- **Network isolation (`--no-net`)**: Runs commands inside an empty `CLONE_NEWNET` namespace.
+- **Review and selective apply**: Flags deletions, type replacements, symlinks, sensitive files (`Cargo.toml`, `package.json`, `.env*`, `.github/`, `*.sh`), and added executable bits. Supports per-file selection, unified/split diff, patch export (`git apply`-compatible), and owner-only `0700` undo snapshots.
 
 ## Requirements
 
-- Linux kernel `>= 5.13` with unprivileged user namespaces, rootless `overlayfs` (`userxattr`), and `Landlock LSM`.
-- Optional: set `SAFE_RUN_TMPDIR` to choose a custom scratch filesystem (useful when `/run/user/$UID` or `/tmp` is small or mounted `noexec`).
-- **Ubuntu 24.04+**: if AppArmor blocks unprivileged user namespaces with `EPERM`, temporarily allow them with:
+- Linux kernel `>= 5.13` with unprivileged user namespaces, rootless `overlayfs` (`userxattr`), and Landlock LSM.
+- Optional: set `SAFE_RUN_TMPDIR` to override the scratch filesystem (default order: `SAFE_RUN_TMPDIR`, `XDG_RUNTIME_DIR`, `/tmp`, `~/.cache`, preferring non-`noexec` mounts).
+- **Ubuntu 24.04+**: if AppArmor blocks unprivileged user namespaces (`EPERM`):
   ```bash
   sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
   ```
 
 ## Install
 
-### Prebuilt static binary (any Linux `x86_64` / `aarch64`, no Rust required)
+### Prebuilt static binary (`x86_64` / `aarch64`)
 
-Download the latest `safe-run-v*-linux-musl.tar.gz` from [GitHub Releases](https://github.com/vispobish01-netizen/safe-run/releases), then:
+Download `safe-run-v*-linux-musl.tar.gz` from [GitHub Releases](https://github.com/vispobish01-netizen/safe-run/releases):
 
 ```bash
 tar -xzf safe-run-*.tar.gz && ./safe-run-*/install.sh
@@ -56,62 +50,53 @@ cargo install --path .
 ## Usage
 
 ```bash
-# Open the interactive Sandbox Cockpit directly on the current project
-# (OverlayFS + Landlock + Secret Masking are ALL active by default!)
-safe-run
-
-# Zero-config AI agent sandboxing (auto-detects agy, opencode, claude, codex, gemini, nvim, cargo)
-safe-run agy
-safe-run claude
-safe-run opencode
-
-# Maximum lockdown for untrusted scripts (adds --no-net + disables auto-profiles)
-safe-run --strict <command...>
-
-# Revert the last applied session (even after pressing Enter / Apply!)
-safe-run undo
-safe-run history
-
-# Preview changes without prompting (always rollback)
-safe-run --dry-run <command...>
-
-# Plain line-oriented output (for scripts / non-TTY)
-safe-run --plain <command...>
-
-# Choose a specific TUI theme
-safe-run --theme tokyo-night <command...>
+safe-run                       # Launch interactive cockpit on current directory
+safe-run agy                   # Sandbox a command with tool-scoped Landlock profile
+safe-run --strict <command...> # Enable --no-net, secret masking, and disable auto-profiles
+safe-run --dry-run <command..> # Show diff and always discard
+safe-run --plain <command...>  # Line-oriented output for scripts and non-TTY usage
+safe-run --theme tokyo-night   # Select a built-in TUI theme
+safe-run history               # List undo snapshots for --dir
+safe-run undo                  # Revert the latest applied snapshot for --dir
 ```
 
-## Keybindings (TUI)
+## Keybindings
 
 | Key | Action |
 | :--- | :--- |
-| `!` | Run any command or AI agent inside the **same live sandbox** (e.g. `agy`, `claude`, `cargo test`) |
-| `$` / `e` | Drop into sandbox shell (`$`) or edit selected file in isolated terminal `$EDITOR` (`e`, override via `SAFE_RUN_EDITOR`) |
-| `f` | Toggle **Changes (Risk Radar)** ⇄ **Full Project Tree** (syntax-highlighted preview of any file) |
-| `I` | Toggle hidden `.gitignore` / build artifacts (`target/`, `node_modules/`, `__pycache__/`, etc.) |
+| `!` | Run a command or agent inside the active sandbox session |
+| `$` / `e` | Open sandbox shell (`$`) or edit selected file in terminal `$EDITOR` (`e`, override with `SAFE_RUN_EDITOR`) |
+| `f` | Toggle Changes list / Project Tree |
+| `I` | Toggle hidden `.gitignore` and build-artifact entries |
 | `j` / `k` / `↑` / `↓` | Move cursor or scroll focused diff |
-| `Ctrl+d` / `Ctrl+u` | Half-page scroll diff from any pane |
-| `]` / `[` | Jump to next / previous `@@` diff hunk |
-| `Tab` / `h` / `l` / `1` / `2` | Switch focus between Files and Diff |
+| `Ctrl+d` / `Ctrl+u` | Half-page scroll diff from either pane |
+| `]` / `[` | Jump to next / previous `@@` hunk |
+| `Tab` / `h` / `l` / `1` / `2` | Switch focus between sidebar and diff pane |
 | `Space` | Toggle apply checkbox (or collapse/expand directory in Project Tree) |
-| `a` / `n` / `x` | Select all / none / deselect all `[HIGH]` risk |
-| `v` / `s` / `t` | Toggle Split diff / Sort (`Risk` \| `Path`) / Cycle theme |
-| `c` | Copy current file diff via OSC 52 |
-| `/` | Live filter by path or risk reason |
-| `:` | Command palette (`:run`, `:shell`, `:tree`, `:changes`, `:apply`, `:rollback`, `:export <file>`, `:theme <name>`, `:audit`, `:drop-high`) |
+| `a` / `n` / `x` | Select all / none / deselect all `[HIGH]` risk entries |
+| `v` / `s` / `t` | Toggle split diff / sort (`Risk` \| `Path`) / cycle theme |
+| `c` | Copy current file patch via OSC 52 |
+| `/` | Filter entries by path or risk reason |
+| `:` | Command palette (`:run`, `:shell`, `:tree`, `:changes`, `:apply`, `:rollback`, `:export <file>`, `:theme <name>`, `:audit`, `:drop-high`, `:q!`) |
 | `i` | Open Sandbox Security & Audit Inspector |
-| `?` | Toggle Keyboard Shortcuts overlay |
-| `Enter` / `y` | Apply selected (with confirm modal on deletions/high-risk) |
-| `q` / `Esc` | Clear active filter (`Esc`), or discard all changes (prompts confirmation when unsaved changes exist; `:q!` / `Ctrl+C` discards immediately) |
+| `?` | Toggle keyboard shortcuts modal |
+| `Enter` / `y` | Apply selected changes (prompts confirmation for deletions/high-risk) |
+| `q` / `Esc` | Clear active filter (`Esc`), or discard changes (prompts confirmation when unsaved changes exist; `:q!` / `Ctrl+C` discards immediately) |
 
 ## Themes
 
-Built-in themes: `midnight`, `tokyo-night`, `catppuccin`, `terminal-ansi` (press `t` or run `:theme <name>` inside the TUI).
-In default `auto` mode, `safe-run` adapts cleanly to any Linux setup:
-1. `~/.config/safe-run/theme.toml` (custom user palette)
-2. Active system/wallpaper palettes if present (`pywal`/`wallust`, `Omarchy`)
-3. Built-in `midnight` fallback (or pass `--theme terminal-ansi` to inherit your terminal emulator's 16-color palette directly)
+Built-in themes: `midnight`, `tokyo-night`, `catppuccin`, `terminal-ansi`.
+In default `auto` mode, `safe-run` checks in order:
+1. `~/.config/safe-run/theme.toml`
+2. System/wallpaper palettes if present (`pywal`/`wallust`, `Omarchy`)
+3. `midnight` fallback (`--theme terminal-ansi` inherits the terminal's 16-color palette)
+
+## Limitations
+
+- Linux only; requires kernel `>= 5.13` with rootless `overlayfs` (`userxattr`) and Landlock.
+- Not a microVM boundary: do not use it to detonate hostile kernel exploits or malware.
+- Non-UTF-8 filenames are not supported in `overlayfs` mount options or the TSV undo manifest.
+- Project Tree previews are capped at 8,000 nodes; file diffs and previews are capped at 1 MiB.
 
 ## Documentation
 

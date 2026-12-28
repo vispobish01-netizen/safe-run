@@ -9,8 +9,76 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-const MAX_STATS_BYTES: u64 = 1024 * 1024; // 1 MiB cap for line-count calculation
-const COMPARE_CHUNK_BYTES: usize = 64 * 1024; // 64 KiB streaming compare buffer
+const MAX_STATS_BYTES: u64 = 1024 * 1024;
+const COMPARE_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Bounded, `O_NOFOLLOW | O_NONBLOCK` read result shared by diff metrics,
+/// plain output rendering, and the TUI preview pane.
+pub(crate) enum BoundedFile {
+    Text(String),
+    Binary(u64),
+    TooLarge(u64),
+    Symlink(PathBuf),
+    Special,
+    Unavailable,
+}
+
+impl BoundedFile {
+    pub(crate) fn describe(&self) -> String {
+        match self {
+            Self::Text(s) => format!("<text, {} bytes>", s.len()),
+            Self::Symlink(p) => format!("symlink -> {}", p.display()),
+            Self::Binary(n) => format!("<binary file, {n} bytes>"),
+            Self::TooLarge(n) => format!("<large file, {n} bytes>"),
+            Self::Special => "<special file>".into(),
+            Self::Unavailable => "<unavailable>".into(),
+        }
+    }
+}
+
+pub(crate) fn read_bounded_file(path: &Path, max_bytes: u64) -> BoundedFile {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return BoundedFile::Unavailable;
+    };
+    if meta.file_type().is_symlink() {
+        return fs::read_link(path).map_or(BoundedFile::Unavailable, BoundedFile::Symlink);
+    }
+    if !meta.is_file() {
+        return BoundedFile::Special;
+    }
+    if meta.len() > max_bytes {
+        return BoundedFile::TooLarge(meta.len());
+    }
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return BoundedFile::Unavailable;
+    };
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return BoundedFile::Special;
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    if file
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return BoundedFile::Unavailable;
+    }
+    let len = bytes.len() as u64;
+    if len > max_bytes {
+        return BoundedFile::TooLarge(len);
+    }
+    if bytes.contains(&0) {
+        return BoundedFile::Binary(len);
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => BoundedFile::Text(text),
+        Err(e) => BoundedFile::Binary(e.as_bytes().len() as u64),
+    }
+}
 
 /// Classification of a single filesystem mutation observed in the sandbox upperdir.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,30 +282,29 @@ fn assess_risk(
     lower_meta: Option<&fs::Metadata>,
     upper_meta: Option<&fs::Metadata>,
 ) -> (RiskLevel, &'static str) {
-    if kind == ChangeKind::Deleted {
-        return (RiskLevel::High, "deletion");
-    }
-    if kind == ChangeKind::TypeChanged {
-        return (RiskLevel::High, "type replaced");
-    }
-    if upper_meta.is_some_and(|m| m.file_type().is_symlink()) {
-        return (RiskLevel::High, "symlink");
-    }
-    if is_sensitive_path(rel_path) {
-        return (RiskLevel::High, "sensitive config/script");
-    }
-    if !is_dir
-        && let Some(um) = upper_meta
-        && (um.permissions().mode() & 0o111) != 0
-        && lower_meta.is_none_or(|lm| (lm.permissions().mode() & 0o111) == 0)
-    {
-        return (RiskLevel::High, "executable bit added");
-    }
-
     match kind {
-        ChangeKind::Modified => (RiskLevel::Medium, "modified"),
-        ChangeKind::Added => (RiskLevel::Low, "new entry"),
-        ChangeKind::Deleted | ChangeKind::TypeChanged => unreachable!(),
+        ChangeKind::Deleted => (RiskLevel::High, "deletion"),
+        ChangeKind::TypeChanged => (RiskLevel::High, "type replaced"),
+        ChangeKind::Modified | ChangeKind::Added => {
+            if upper_meta.is_some_and(|m| m.file_type().is_symlink()) {
+                return (RiskLevel::High, "symlink");
+            }
+            if is_sensitive_path(rel_path) {
+                return (RiskLevel::High, "sensitive config/script");
+            }
+            if !is_dir
+                && let Some(um) = upper_meta
+                && (um.permissions().mode() & 0o111) != 0
+                && lower_meta.is_none_or(|lm| (lm.permissions().mode() & 0o111) == 0)
+            {
+                return (RiskLevel::High, "executable bit added");
+            }
+            if kind == ChangeKind::Modified {
+                (RiskLevel::Medium, "modified")
+            } else {
+                (RiskLevel::Low, "new entry")
+            }
+        }
     }
 }
 
@@ -299,43 +366,24 @@ fn compute_file_metrics(
         ChangeKind::Modified | ChangeKind::TypeChanged => new_size.saturating_sub(old_size),
     };
 
-    let read_small_text = |p: &Path, meta: Option<&fs::Metadata>| -> Option<String> {
-        let m = meta?;
-        if !m.is_file() || m.len() > MAX_STATS_BYTES {
-            return None;
+    let read_small_text = |p: &Path| -> Option<String> {
+        match read_bounded_file(p, MAX_STATS_BYTES) {
+            BoundedFile::Text(s) => Some(s),
+            _ => None,
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(p)
-            .ok()?;
-        if !file.metadata().ok()?.is_file() {
-            return None;
-        }
-        let mut bytes = Vec::with_capacity(usize::try_from(m.len()).unwrap_or(0));
-        file.take(MAX_STATS_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .ok()?;
-        if bytes.len() as u64 > MAX_STATS_BYTES || bytes.contains(&0) {
-            return None;
-        }
-        String::from_utf8(bytes).ok()
     };
 
     match kind {
         ChangeKind::Added => {
-            let added = read_small_text(upper_path, upper_meta).map_or(0, |s| s.lines().count());
+            let added = read_small_text(upper_path).map_or(0, |s| s.lines().count());
             (added, 0, size_delta)
         }
         ChangeKind::Deleted => {
-            let removed = read_small_text(lower_path, lower_meta).map_or(0, |s| s.lines().count());
+            let removed = read_small_text(lower_path).map_or(0, |s| s.lines().count());
             (0, removed, size_delta)
         }
         ChangeKind::Modified | ChangeKind::TypeChanged => {
-            match (
-                read_small_text(lower_path, lower_meta),
-                read_small_text(upper_path, upper_meta),
-            ) {
+            match (read_small_text(lower_path), read_small_text(upper_path)) {
                 (Some(old_t), Some(new_t)) => {
                     let diff = TextDiff::from_lines(&old_t, &new_t);
                     let mut added = 0;

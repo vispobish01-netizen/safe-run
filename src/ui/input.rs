@@ -32,7 +32,16 @@ pub(crate) fn handle_key(
 
     app.status_toast = None;
 
-    // 1. Active modal takes priority.
+    if app.modal != Modal::None {
+        return handle_modal_key(app, key);
+    }
+    if app.input_mode != InputMode::Normal {
+        return handle_prompt_key(app, key, target_dir, upper_dir);
+    }
+    handle_normal_key(app, key)
+}
+
+fn handle_modal_key(app: &mut AppState, key: KeyEvent) -> InputAction {
     match app.modal {
         Modal::Help | Modal::Audit => {
             if matches!(
@@ -41,113 +50,106 @@ pub(crate) fn handle_key(
             ) {
                 app.modal = Modal::None;
             }
-            return InputAction::Continue;
         }
-        Modal::ConfirmApply => {
-            match key.code {
-                KeyCode::Char('y') | KeyCode::Enter => return InputAction::Apply,
-                KeyCode::Char('n' | 'q') | KeyCode::Esc => app.modal = Modal::None,
-                _ => {}
-            }
-            return InputAction::Continue;
-        }
-        Modal::ConfirmRollback => {
-            match key.code {
-                KeyCode::Char('y' | 'q') | KeyCode::Enter => return InputAction::Rollback,
-                KeyCode::Char('n') | KeyCode::Esc => app.modal = Modal::None,
-                _ => {}
-            }
-            return InputAction::Continue;
-        }
+        Modal::ConfirmApply => match key.code {
+            KeyCode::Char('y') | KeyCode::Enter => return InputAction::Apply,
+            KeyCode::Char('n' | 'q') | KeyCode::Esc => app.modal = Modal::None,
+            _ => {}
+        },
+        Modal::ConfirmRollback => match key.code {
+            KeyCode::Char('y' | 'q') | KeyCode::Enter => return InputAction::Rollback,
+            KeyCode::Char('n') | KeyCode::Esc => app.modal = Modal::None,
+            _ => {}
+        },
         Modal::None => {}
     }
+    InputAction::Continue
+}
 
-    // 2. Prompt input modes (`/`, `:`, `!`).
+fn handle_prompt_key(
+    app: &mut AppState,
+    key: KeyEvent,
+    target_dir: &Path,
+    upper_dir: &Path,
+) -> InputAction {
     match app.input_mode {
-        InputMode::Filter => {
-            match key.code {
-                KeyCode::Enter => app.input_mode = InputMode::Normal,
-                KeyCode::Esc => {
-                    app.input_mode = InputMode::Normal;
-                    app.filter_query.clear();
-                    app.rebuild_views();
-                }
-                KeyCode::Backspace => {
-                    app.filter_query.pop();
-                    app.rebuild_views();
-                }
-                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    app.filter_query.clear();
-                    app.rebuild_views();
-                }
-                KeyCode::Char(c) => {
-                    app.filter_query.push(c);
-                    app.rebuild_views();
-                }
-                _ => {}
+        InputMode::Filter => match key.code {
+            KeyCode::Enter => app.input_mode = InputMode::Normal,
+            KeyCode::Esc => {
+                app.input_mode = InputMode::Normal;
+                app.filter_query.clear();
+                app.rebuild_views();
             }
-            return InputAction::Continue;
-        }
-        InputMode::Command => {
-            match key.code {
-                KeyCode::Esc => {
-                    app.input_mode = InputMode::Normal;
-                    app.command_input.clear();
-                }
-                KeyCode::Backspace => {
-                    if app.command_input.pop().is_none() {
-                        app.input_mode = InputMode::Normal;
-                    }
-                }
-                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    app.command_input.clear();
-                }
-                KeyCode::Enter => {
-                    let cmd = std::mem::take(&mut app.command_input);
-                    app.input_mode = InputMode::Normal;
-                    return execute_palette_command(app, cmd.trim(), target_dir, upper_dir);
-                }
-                KeyCode::Char(c) => app.command_input.push(c),
-                _ => {}
+            KeyCode::Backspace => {
+                app.filter_query.pop();
+                app.rebuild_views();
             }
-            return InputAction::Continue;
-        }
-        InputMode::RunCommand => {
-            match key.code {
-                KeyCode::Esc => {
-                    app.input_mode = InputMode::Normal;
-                    app.run_input.clear();
-                }
-                KeyCode::Backspace => {
-                    if app.run_input.pop().is_none() {
-                        app.input_mode = InputMode::Normal;
-                    }
-                }
-                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    app.run_input.clear();
-                }
-                KeyCode::Enter => {
-                    let raw = std::mem::take(&mut app.run_input);
-                    let trimmed = raw.trim().to_string();
-                    app.input_mode = InputMode::Normal;
-                    if !trimmed.is_empty() {
-                        let shell = resolve_shell();
-                        return InputAction::RunInSandbox {
-                            argv: vec![shell, "-c".into(), trimmed.clone()],
-                            label: trimmed,
-                            notice: None,
-                        };
-                    }
-                }
-                KeyCode::Char(c) => app.run_input.push(c),
-                _ => {}
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.filter_query.clear();
+                app.rebuild_views();
             }
-            return InputAction::Continue;
-        }
+            KeyCode::Char(c) => {
+                app.filter_query.push(c);
+                app.rebuild_views();
+            }
+            _ => {}
+        },
+        InputMode::Command => match key.code {
+            KeyCode::Esc => {
+                app.input_mode = InputMode::Normal;
+                app.command_input.clear();
+            }
+            KeyCode::Backspace => {
+                if app.command_input.pop().is_none() {
+                    app.input_mode = InputMode::Normal;
+                }
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.command_input.clear();
+            }
+            KeyCode::Enter => {
+                let cmd = std::mem::take(&mut app.command_input);
+                app.input_mode = InputMode::Normal;
+                return execute_palette_command(app, cmd.trim(), target_dir, upper_dir);
+            }
+            KeyCode::Char(c) => app.command_input.push(c),
+            _ => {}
+        },
+        InputMode::RunCommand => match key.code {
+            KeyCode::Esc => {
+                app.input_mode = InputMode::Normal;
+                app.run_input.clear();
+            }
+            KeyCode::Backspace => {
+                if app.run_input.pop().is_none() {
+                    app.input_mode = InputMode::Normal;
+                }
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.run_input.clear();
+            }
+            KeyCode::Enter => {
+                let raw = std::mem::take(&mut app.run_input);
+                let trimmed = raw.trim().to_string();
+                app.input_mode = InputMode::Normal;
+                if !trimmed.is_empty() {
+                    let shell = resolve_shell();
+                    return InputAction::RunInSandbox {
+                        argv: vec![shell, "-c".into(), trimmed.clone()],
+                        label: trimmed,
+                        notice: None,
+                    };
+                }
+            }
+            KeyCode::Char(c) => app.run_input.push(c),
+            _ => {}
+        },
         InputMode::Normal => {}
     }
+    InputAction::Continue
+}
 
-    // 3. Global Ctrl shortcuts (scroll diff from any pane).
+fn handle_normal_key(app: &mut AppState, key: KeyEvent) -> InputAction {
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         match key.code {
             KeyCode::Char('d') => {
@@ -162,7 +164,6 @@ pub(crate) fn handle_key(
         }
     }
 
-    // 4. Normal mode keyboard-first shortcuts.
     match key.code {
         KeyCode::Esc => {
             if !app.filter_query.is_empty() {

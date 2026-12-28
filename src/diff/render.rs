@@ -1,12 +1,10 @@
-use crate::diff::{ChangeKind, ChangeSet, FileChange, RiskLevel};
+use crate::diff::{BoundedFile, ChangeKind, ChangeSet, FileChange, RiskLevel, read_bounded_file};
 use owo_colors::OwoColorize;
 use similar::{ChangeTag, TextDiff};
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::io::{self, Write};
 use std::path::Path;
 
-const MAX_DIFF_BYTES: u64 = 1024 * 1024; // 1 MiB cap for inline text diff
+const MAX_DIFF_BYTES: u64 = 1024 * 1024;
 
 /// Prints a compact, color-coded summary of all mutations in `changeset`.
 /// Build/cache artifacts (`is_ignored`) are collapsed into a single footer line
@@ -145,45 +143,23 @@ fn render_file_diff(target_dir: &Path, upper_dir: &Path, change: &FileChange) {
     }
 
     match change.kind {
-        ChangeKind::Added => match read_text_preview(&upper_path) {
-            Preview::Text(new_text) => print_text_diff(&mut out, "", &new_text),
-            Preview::Symlink(dst) => {
-                let _ = writeln!(
-                    out,
-                    "  {}",
-                    format!("+ symlink -> {}", dst.display()).green()
-                );
+        ChangeKind::Added => match read_bounded_file(&upper_path, MAX_DIFF_BYTES) {
+            BoundedFile::Text(new_text) => print_text_diff(&mut out, "", &new_text),
+            other => {
+                let _ = writeln!(out, "  {}", format!("+ {}", other.describe()).green());
             }
-            Preview::Binary(size) => {
-                let _ = writeln!(
-                    out,
-                    "  {}",
-                    format!("+ <binary file, {size} bytes>").green()
-                );
-            }
-            Preview::TooLarge(size) => {
-                let _ = writeln!(out, "  {}", format!("+ <large file, {size} bytes>").green());
-            }
-            Preview::Unavailable => {}
         },
-        ChangeKind::Deleted => match read_text_preview(&lower_path) {
-            Preview::Text(old_text) => print_text_diff(&mut out, &old_text, ""),
-            Preview::Symlink(dst) => {
-                let _ = writeln!(out, "  {}", format!("- symlink -> {}", dst.display()).red());
+        ChangeKind::Deleted => match read_bounded_file(&lower_path, MAX_DIFF_BYTES) {
+            BoundedFile::Text(old_text) => print_text_diff(&mut out, &old_text, ""),
+            other => {
+                let _ = writeln!(out, "  {}", format!("- {}", other.describe()).red());
             }
-            Preview::Binary(size) => {
-                let _ = writeln!(out, "  {}", format!("- <binary file, {size} bytes>").red());
-            }
-            Preview::TooLarge(size) => {
-                let _ = writeln!(out, "  {}", format!("- <large file, {size} bytes>").red());
-            }
-            Preview::Unavailable => {}
         },
         ChangeKind::Modified | ChangeKind::TypeChanged => {
-            let old_p = read_text_preview(&lower_path);
-            let new_p = read_text_preview(&upper_path);
+            let old_p = read_bounded_file(&lower_path, MAX_DIFF_BYTES);
+            let new_p = read_bounded_file(&upper_path, MAX_DIFF_BYTES);
             match (old_p, new_p) {
-                (Preview::Text(old_text), Preview::Text(new_text)) => {
+                (BoundedFile::Text(old_text), BoundedFile::Text(new_text)) => {
                     print_text_diff(&mut out, &old_text, &new_text);
                 }
                 (old_other, new_other) => {
@@ -214,70 +190,5 @@ fn print_text_diff(out: &mut impl Write, old: &str, new: &str) {
                 return;
             }
         }
-    }
-}
-
-enum Preview {
-    Text(String),
-    Symlink(std::path::PathBuf),
-    Binary(u64),
-    TooLarge(u64),
-    Unavailable,
-}
-
-impl Preview {
-    fn describe(&self) -> String {
-        match self {
-            Preview::Text(s) => format!("<text, {} bytes>", s.len()),
-            Preview::Symlink(p) => format!("symlink -> {}", p.display()),
-            Preview::Binary(n) => format!("<binary file, {n} bytes>"),
-            Preview::TooLarge(n) => format!("<large file, {n} bytes>"),
-            Preview::Unavailable => "<unavailable>".into(),
-        }
-    }
-}
-
-fn read_text_preview(path: &Path) -> Preview {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return Preview::Unavailable;
-    };
-    if meta.file_type().is_symlink() {
-        return fs::read_link(path)
-            .map(Preview::Symlink)
-            .unwrap_or(Preview::Unavailable);
-    }
-    if !meta.is_file() {
-        return Preview::Unavailable;
-    }
-    if meta.len() > MAX_DIFF_BYTES {
-        return Preview::TooLarge(meta.len());
-    }
-    let Ok(file) = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-    else {
-        return Preview::Unavailable;
-    };
-    if !file.metadata().is_ok_and(|m| m.is_file()) {
-        return Preview::Unavailable;
-    }
-    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-    if file
-        .take(MAX_DIFF_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .is_err()
-    {
-        return Preview::Unavailable;
-    }
-    if bytes.len() as u64 > MAX_DIFF_BYTES {
-        return Preview::TooLarge(bytes.len() as u64);
-    }
-    if bytes.contains(&0) {
-        return Preview::Binary(bytes.len() as u64);
-    }
-    match String::from_utf8(bytes) {
-        Ok(text) => Preview::Text(text),
-        Err(e) => Preview::Binary(e.as_bytes().len() as u64),
     }
 }

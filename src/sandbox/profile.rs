@@ -1,8 +1,6 @@
-//! Zero-config per-command Landlock profiles (principle of least privilege).
-//!
-//! Grants only tool-specific state/cache subdirectories for well-known AI agents,
-//! editors, and build tools — never broad `~/.cache` or `~/.local/state` — and
-//! stays completely disabled when `--strict` is active.
+//! Per-command Landlock write profiles for common AI CLIs, editors, and toolchains.
+//! Grants only tool-specific state/cache subdirectories (never broad `~/.cache` or
+//! `~/.local/state`). Disabled when `--strict` is set.
 
 use std::path::PathBuf;
 

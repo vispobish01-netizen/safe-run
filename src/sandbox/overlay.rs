@@ -14,7 +14,7 @@ use nix::unistd::{
 };
 use std::ffi::CString;
 use std::fs;
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -138,6 +138,266 @@ impl OverlaySession {
     }
 }
 
+struct ExecSignalGuard {
+    prev_sigint: Option<SigHandler>,
+    prev_sigterm: Option<SigHandler>,
+    prev_sighup: Option<SigHandler>,
+}
+
+impl ExecSignalGuard {
+    fn install(child: Pid) -> Self {
+        EXEC_TERM_SIGNAL.store(0, Ordering::Relaxed);
+        EXEC_ACTIVE_CHILD.store(child.as_raw(), Ordering::Relaxed);
+
+        // SAFETY: `SigIgn` and `handle_exec_term` (atomics + `libc::kill`) are async-signal-safe.
+        let prev_sigint = unsafe { signal(Signal::SIGINT, SigHandler::SigIgn) }.ok();
+        // SAFETY: `handle_exec_term` only performs atomic operations and `libc::kill`.
+        let prev_sigterm =
+            unsafe { signal(Signal::SIGTERM, SigHandler::Handler(handle_exec_term)) }.ok();
+        // SAFETY: Same async-signal-safe `handle_exec_term` handler for `SIGHUP`.
+        let prev_sighup =
+            unsafe { signal(Signal::SIGHUP, SigHandler::Handler(handle_exec_term)) }.ok();
+
+        Self {
+            prev_sigint,
+            prev_sigterm,
+            prev_sighup,
+        }
+    }
+}
+
+impl Drop for ExecSignalGuard {
+    fn drop(&mut self) {
+        EXEC_ACTIVE_CHILD.store(0, Ordering::Relaxed);
+        if let Some(prev) = self.prev_sigint {
+            // SAFETY: Restoring the exact previous `SIGINT` handler saved in `install`.
+            let _ = unsafe { signal(Signal::SIGINT, prev) };
+        }
+        if let Some(prev) = self.prev_sigterm {
+            // SAFETY: Restoring the exact previous `SIGTERM` handler saved in `install`.
+            let _ = unsafe { signal(Signal::SIGTERM, prev) };
+        }
+        if let Some(prev) = self.prev_sighup {
+            // SAFETY: Restoring the exact previous `SIGHUP` handler saved in `install`.
+            let _ = unsafe { signal(Signal::SIGHUP, prev) };
+        }
+    }
+}
+
+struct ExecSpec<'a> {
+    parent_pid: Pid,
+    clone_flags: CloneFlags,
+    uid_map: &'a str,
+    gid_map: &'a str,
+    mount_opts: &'a str,
+    isolate_tmp: bool,
+    effective_rw_paths: &'a [PathBuf],
+    c_args: &'a [CString],
+    cmd_name: &'a str,
+}
+
+impl OverlaySession {
+    fn run_supervisor(&self, spec: &ExecSpec<'_>, err_write_fd: OwnedFd) -> ! {
+        // Ensure the supervisor exits if the parent `safe-run` process is killed abruptly.
+        // SAFETY: `prctl(PR_SET_PDEATHSIG, SIGKILL)` takes a valid signal number.
+        unsafe {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+        }
+        if getppid() != spec.parent_pid {
+            // SAFETY: Parent exited before `prctl` took effect; terminate child immediately.
+            unsafe { libc::_exit(126) };
+        }
+
+        if let Err(msg) = self.setup_namespaces_and_mounts(spec) {
+            write_child_error(&err_write_fd, &msg);
+            // SAFETY: Immediate child exit without running parent destructors.
+            unsafe { libc::_exit(126) };
+        }
+
+        // Fork into the unshared PID namespace so the inner child runs as PID 1.
+        // When PID 1 exits, the kernel sends `SIGKILL` to all remaining descendants.
+        // SAFETY: Single-threaded child process entering the new PID namespace.
+        match unsafe { fork() } {
+            Ok(ForkResult::Child) => self.run_pid1_init(spec, err_write_fd),
+            Ok(ForkResult::Parent { child: init_pid }) => {
+                drop(err_write_fd);
+                // SAFETY: Supervisor ignores `SIGINT` while waiting for PID 1.
+                unsafe {
+                    let _ = signal(Signal::SIGINT, SigHandler::SigIgn);
+                }
+                let exit_code = loop {
+                    match waitpid(init_pid, None) {
+                        Ok(WaitStatus::Exited(_, code)) => break code,
+                        Ok(WaitStatus::Signaled(_, sig, _)) => break 128 + (sig as i32),
+                        Ok(_) => continue,
+                        Err(nix::errno::Errno::EINTR) => continue,
+                        Err(_) => break 1,
+                    }
+                };
+                // SAFETY: Supervisor exits with the sandboxed command's exit code.
+                unsafe { libc::_exit(exit_code) };
+            }
+            Err(e) => {
+                write_child_error(
+                    &err_write_fd,
+                    &format!("fork into PID namespace failed: {e}"),
+                );
+                // SAFETY: Immediate exit on failed PID-namespace fork.
+                unsafe { libc::_exit(126) };
+            }
+        }
+    }
+
+    fn setup_namespaces_and_mounts(&self, spec: &ExecSpec<'_>) -> std::result::Result<(), String> {
+        unshare(spec.clone_flags).map_err(|e| format_unshare_error(spec.clone_flags, e))?;
+
+        fs::write("/proc/self/setgroups", "deny")
+            .map_err(|e| format!("failed to write /proc/self/setgroups: {e}"))?;
+        fs::write("/proc/self/uid_map", spec.uid_map)
+            .map_err(|e| format!("failed to write /proc/self/uid_map: {e}"))?;
+        fs::write("/proc/self/gid_map", spec.gid_map)
+            .map_err(|e| format!("failed to write /proc/self/gid_map: {e}"))?;
+
+        mount::<str, str, str, str>(None, "/", None, MsFlags::MS_REC | MsFlags::MS_PRIVATE, None)
+            .map_err(|e| format!("mount --make-rprivate / failed: {e}"))?;
+
+        mount(
+            Some("overlay"),
+            &self.config.target_dir,
+            Some("overlay"),
+            MsFlags::empty(),
+            Some(spec.mount_opts),
+        )
+        .map_err(|e| format_overlay_mount_error(&self.config.target_dir, e))?;
+
+        for mask in &self.secret_masks {
+            let stub = if mask.is_dir {
+                &self.empty_dir
+            } else {
+                &self.empty_file
+            };
+            mount::<Path, Path, str, str>(
+                Some(stub),
+                &mask.host_path,
+                None,
+                MsFlags::MS_BIND,
+                None,
+            )
+            .map_err(|e| {
+                format!(
+                    "failed to mask secret path {}: {e}",
+                    mask.host_path.display()
+                )
+            })?;
+        }
+
+        if spec.isolate_tmp && Path::new("/tmp").is_dir() {
+            mount::<Path, str, str, str>(
+                Some(&self.sandbox_tmp),
+                "/tmp",
+                None,
+                MsFlags::MS_BIND,
+                None,
+            )
+            .map_err(|e| format!("private /tmp bind mount failed: {e}"))?;
+        }
+
+        chdir(&self.config.target_dir)
+            .map_err(|e| format!("chdir({}) failed: {e}", self.config.target_dir.display()))?;
+
+        Ok(())
+    }
+
+    fn run_pid1_init(&self, spec: &ExecSpec<'_>, err_write_fd: OwnedFd) -> ! {
+        // SAFETY: Kill the entire PID namespace if the outer supervisor dies unexpectedly.
+        unsafe {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+        }
+
+        // Best-effort private `/proc` mount; ignored on hosts that overmount masked `/proc` entries.
+        let _ = mount::<str, str, str, str>(
+            Some("proc"),
+            "/proc",
+            Some("proc"),
+            MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
+            None,
+        );
+
+        // Run the user command as PID 2 so default fatal signal dispositions work normally.
+        // SAFETY: Single-threaded PID-1 init forking the sandboxed command.
+        match unsafe { fork() } {
+            Ok(ForkResult::Child) => self.exec_sandboxed_command(spec, err_write_fd),
+            Ok(ForkResult::Parent { child: cmd_pid }) => {
+                drop(err_write_fd);
+                SANDBOX_MAIN_CHILD_PID.store(cmd_pid.as_raw(), Ordering::Relaxed);
+                // SAFETY: Ignore `SIGINT` (delivered directly by TTY) and forward `SIGTERM`/`SIGHUP`.
+                unsafe {
+                    let _ = signal(Signal::SIGINT, SigHandler::SigIgn);
+                    let _ = signal(
+                        Signal::SIGTERM,
+                        SigHandler::Handler(forward_signal_to_sandbox_child),
+                    );
+                    let _ = signal(
+                        Signal::SIGHUP,
+                        SigHandler::Handler(forward_signal_to_sandbox_child),
+                    );
+                }
+
+                let exit_code = loop {
+                    match waitpid(Pid::from_raw(-1), None) {
+                        Ok(WaitStatus::Exited(pid, code)) if pid == cmd_pid => break code,
+                        Ok(WaitStatus::Signaled(pid, sig, _)) if pid == cmd_pid => {
+                            break 128 + (sig as i32);
+                        }
+                        Ok(_) => continue,
+                        Err(nix::errno::Errno::EINTR) => continue,
+                        Err(_) => break 1,
+                    }
+                };
+                // SAFETY: Exiting PID 1 terminates all remaining descendants in the PID namespace.
+                unsafe { libc::_exit(exit_code) };
+            }
+            Err(e) => {
+                write_child_error(
+                    &err_write_fd,
+                    &format!("inner fork for command failed: {e}"),
+                );
+                // SAFETY: Immediate exit on failed inner fork.
+                unsafe { libc::_exit(126) };
+            }
+        }
+    }
+
+    fn exec_sandboxed_command(&self, spec: &ExecSpec<'_>, err_write_fd: OwnedFd) -> ! {
+        // SAFETY: Restore default signal handlers before executing the target command.
+        unsafe {
+            let _ = signal(Signal::SIGINT, SigHandler::SigDfl);
+            let _ = signal(Signal::SIGTERM, SigHandler::SigDfl);
+            let _ = signal(Signal::SIGHUP, SigHandler::SigDfl);
+        }
+
+        if self.config.enable_landlock
+            && let Err(msg) = enforce_confinement(&self.config.target_dir, spec.effective_rw_paths)
+        {
+            write_child_error(&err_write_fd, &msg);
+            // SAFETY: Immediate child exit after confinement setup failure.
+            unsafe { libc::_exit(126) };
+        }
+
+        match execvp(&spec.c_args[0], spec.c_args) {
+            Ok(infallible) => match infallible {},
+            Err(e) => {
+                write_child_error(
+                    &err_write_fd,
+                    &format!("failed to exec '{}': {e}", spec.cmd_name),
+                );
+                // SAFETY: Immediate child exit after failed `execvp`.
+                unsafe { libc::_exit(127) };
+            }
+        }
+    }
+}
+
 impl SandboxSession for OverlaySession {
     fn upper_dir(&self) -> &Path {
         &self.upper_dir
@@ -152,13 +412,10 @@ impl SandboxSession for OverlaySession {
             return Err(SafeRunError::EmptyCommand);
         }
 
-        // Reset `work/` before each remount so overlayfs always gets a clean workdir
-        // while `upper/` preserves all mutations from previous commands in this session.
+        // Reset `work/` before each remount; `upper/` retains changes across turns.
         let _ = remove_dir_all_force(&self.work_dir);
         fs::create_dir_all(&self.work_dir)?;
 
-        // Auto-resolve minimal per-tool Landlock profile (e.g. `agy`, `claude`, `opencode`, `nvim`)
-        // unless `--strict` is active, so users get true zero-config execution.
         let auto_profile = resolve_for_command(command, self.config.strict);
         let effective_cmd = auto_profile.rewritten_argv.as_deref().unwrap_or(command);
         let mut effective_rw_paths = self.config.extra_rw_paths.clone();
@@ -200,247 +457,29 @@ impl SandboxSession for OverlaySession {
             clone_flags |= CloneFlags::CLONE_NEWNET;
         }
 
-        let parent_pid = getpid();
+        let spec = ExecSpec {
+            parent_pid: getpid(),
+            clone_flags,
+            uid_map: &uid_map,
+            gid_map: &gid_map,
+            mount_opts: &mount_opts,
+            isolate_tmp,
+            effective_rw_paths: &effective_rw_paths,
+            c_args: &c_args,
+            cmd_name: &command[0],
+        };
+
         let started = Instant::now();
 
-        // SAFETY: `safe-run` is strictly single-threaded before calling `fork()`,
-        // and the child only calls async-signal-safe / pre-exec setup before `execvp`/`_exit`.
+        // SAFETY: `safe-run` is single-threaded prior to `fork()`.
         match unsafe { fork() } {
             Ok(ForkResult::Child) => {
                 drop(err_read_fd);
-
-                // Ensure the sandbox supervisor dies immediately if the parent `safe-run`
-                // process is abruptly killed (e.g. `SIGKILL` or terminal crash).
-                // SAFETY: `prctl(PR_SET_PDEATHSIG, SIGKILL)` takes a valid signal number.
-                unsafe {
-                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-                }
-                if getppid() != parent_pid {
-                    // SAFETY: Parent already exited before `prctl` took effect; terminate immediately.
-                    unsafe { libc::_exit(126) };
-                }
-
-                let setup_result: std::result::Result<(), String> = (|| {
-                    unshare(clone_flags).map_err(|e| format_unshare_error(clone_flags, e))?;
-
-                    fs::write("/proc/self/setgroups", "deny")
-                        .map_err(|e| format!("failed to write /proc/self/setgroups: {e}"))?;
-                    fs::write("/proc/self/uid_map", &uid_map)
-                        .map_err(|e| format!("failed to write /proc/self/uid_map: {e}"))?;
-                    fs::write("/proc/self/gid_map", &gid_map)
-                        .map_err(|e| format!("failed to write /proc/self/gid_map: {e}"))?;
-
-                    mount::<str, str, str, str>(
-                        None,
-                        "/",
-                        None,
-                        MsFlags::MS_REC | MsFlags::MS_PRIVATE,
-                        None,
-                    )
-                    .map_err(|e| format!("mount --make-rprivate / failed: {e}"))?;
-
-                    mount(
-                        Some("overlay"),
-                        &self.config.target_dir,
-                        Some("overlay"),
-                        MsFlags::empty(),
-                        Some(mount_opts.as_str()),
-                    )
-                    .map_err(|e| format_overlay_mount_error(&self.config.target_dir, e))?;
-
-                    for mask in &self.secret_masks {
-                        let stub = if mask.is_dir {
-                            &self.empty_dir
-                        } else {
-                            &self.empty_file
-                        };
-                        mount::<Path, Path, str, str>(
-                            Some(stub),
-                            &mask.host_path,
-                            None,
-                            MsFlags::MS_BIND,
-                            None,
-                        )
-                        .map_err(|e| {
-                            format!(
-                                "failed to mask secret path {}: {e}",
-                                mask.host_path.display()
-                            )
-                        })?;
-                    }
-
-                    if isolate_tmp && Path::new("/tmp").is_dir() {
-                        mount::<Path, str, str, str>(
-                            Some(&self.sandbox_tmp),
-                            "/tmp",
-                            None,
-                            MsFlags::MS_BIND,
-                            None,
-                        )
-                        .map_err(|e| format!("private /tmp bind mount failed: {e}"))?;
-                    }
-
-                    chdir(&self.config.target_dir).map_err(|e| {
-                        format!("chdir({}) failed: {e}", self.config.target_dir.display())
-                    })?;
-
-                    Ok(())
-                })();
-
-                if let Err(msg) = setup_result {
-                    write_child_error(&err_write_fd, &msg);
-                    // SAFETY: Terminating the forked child immediately without running parent destructors.
-                    unsafe { libc::_exit(126) };
-                }
-
-                // Fork into the new PID namespace: this inner child becomes PID 1 (mini-init).
-                // When PID 1 exits, the Linux kernel atomically SIGKILLs EVERY remaining
-                // background process, daemon, LSP server, or MCP helper spawned in the sandbox.
-                // SAFETY: Single-threaded child process entering the unshared PID namespace.
-                match unsafe { fork() } {
-                    Ok(ForkResult::Child) => {
-                        // SAFETY: Kill entire PID namespace if the outer supervisor dies unexpectedly.
-                        unsafe {
-                            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-                        }
-
-                        // Best-effort private `/proc` mount so tools reading `/proc/<pid>` see
-                        // accurate sandbox PIDs and cannot snoop host processes. Ignored if
-                        // a container host has overmounted masked paths under `/proc`.
-                        let _ = mount::<str, str, str, str>(
-                            Some("proc"),
-                            "/proc",
-                            Some("proc"),
-                            MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
-                            None,
-                        );
-
-                        // Fork PID 2 for the actual user command so standard `SIGINT`/`SIGTERM`
-                        // default signal disposition works normally (Linux PID 1 ignores unhandled
-                        // fatal signals via `SIGNAL_UNKILLABLE`).
-                        // SAFETY: Single-threaded PID-1 mini-init forking the sandboxed command.
-                        match unsafe { fork() } {
-                            Ok(ForkResult::Child) => {
-                                // SAFETY: Restore default `SIGINT`/`SIGTERM`/`SIGHUP` before `execvp`.
-                                unsafe {
-                                    let _ = signal(Signal::SIGINT, SigHandler::SigDfl);
-                                    let _ = signal(Signal::SIGTERM, SigHandler::SigDfl);
-                                    let _ = signal(Signal::SIGHUP, SigHandler::SigDfl);
-                                }
-
-                                if self.config.enable_landlock
-                                    && let Err(msg) = enforce_confinement(
-                                        &self.config.target_dir,
-                                        &effective_rw_paths,
-                                    )
-                                {
-                                    write_child_error(&err_write_fd, &msg);
-                                    // SAFETY: Immediate child exit after confinement setup failure.
-                                    unsafe { libc::_exit(126) };
-                                }
-
-                                match execvp(&c_args[0], &c_args) {
-                                    Ok(infallible) => match infallible {},
-                                    Err(e) => {
-                                        write_child_error(
-                                            &err_write_fd,
-                                            &format!("failed to exec '{}': {e}", command[0]),
-                                        );
-                                        // SAFETY: Immediate child exit after failed `execvp`.
-                                        unsafe { libc::_exit(127) };
-                                    }
-                                }
-                            }
-                            Ok(ForkResult::Parent { child: cmd_pid }) => {
-                                drop(err_write_fd);
-                                SANDBOX_MAIN_CHILD_PID.store(cmd_pid.as_raw(), Ordering::Relaxed);
-                                // SAFETY: Ignore `SIGINT` (the TTY delivers it straight to `cmd_pid`)
-                                // and forward `SIGTERM`/`SIGHUP` via an async-signal-safe handler.
-                                unsafe {
-                                    let _ = signal(Signal::SIGINT, SigHandler::SigIgn);
-                                    let _ = signal(
-                                        Signal::SIGTERM,
-                                        SigHandler::Handler(forward_signal_to_sandbox_child),
-                                    );
-                                    let _ = signal(
-                                        Signal::SIGHUP,
-                                        SigHandler::Handler(forward_signal_to_sandbox_child),
-                                    );
-                                }
-
-                                // Reap zombies and wait until `cmd_pid` exits.
-                                let exit_code = loop {
-                                    match waitpid(Pid::from_raw(-1), None) {
-                                        Ok(WaitStatus::Exited(pid, code)) if pid == cmd_pid => {
-                                            break code;
-                                        }
-                                        Ok(WaitStatus::Signaled(pid, sig, _)) if pid == cmd_pid => {
-                                            break 128 + (sig as i32);
-                                        }
-                                        Ok(_) => continue,
-                                        Err(nix::errno::Errno::EINTR) => continue,
-                                        Err(_) => break 1,
-                                    }
-                                };
-
-                                // Exiting PID 1 causes the kernel to SIGKILL all remaining
-                                // descendants in this PID namespace immediately.
-                                // SAFETY: Immediate exit of PID-1 mini-init with command's exit code.
-                                unsafe { libc::_exit(exit_code) };
-                            }
-                            Err(e) => {
-                                write_child_error(
-                                    &err_write_fd,
-                                    &format!("inner fork for command failed: {e}"),
-                                );
-                                // SAFETY: Immediate exit on failed inner fork.
-                                unsafe { libc::_exit(126) };
-                            }
-                        }
-                    }
-                    Ok(ForkResult::Parent { child: init_pid }) => {
-                        drop(err_write_fd);
-                        // SAFETY: Supervisor ignores `SIGINT` while waiting for PID-1 init.
-                        unsafe {
-                            let _ = signal(Signal::SIGINT, SigHandler::SigIgn);
-                        }
-                        let exit_code = loop {
-                            match waitpid(init_pid, None) {
-                                Ok(WaitStatus::Exited(_, code)) => break code,
-                                Ok(WaitStatus::Signaled(_, sig, _)) => break 128 + (sig as i32),
-                                Ok(_) => continue,
-                                Err(nix::errno::Errno::EINTR) => continue,
-                                Err(_) => break 1,
-                            }
-                        };
-                        // SAFETY: Supervisor exits with the exact sandbox exit code.
-                        unsafe { libc::_exit(exit_code) };
-                    }
-                    Err(e) => {
-                        write_child_error(
-                            &err_write_fd,
-                            &format!("fork into PID namespace failed: {e}"),
-                        );
-                        // SAFETY: Immediate exit on failed PID-namespace fork.
-                        unsafe { libc::_exit(126) };
-                    }
-                }
+                self.run_supervisor(&spec, err_write_fd);
             }
             Ok(ForkResult::Parent { child }) => {
                 drop(err_write_fd);
-
-                EXEC_TERM_SIGNAL.store(0, Ordering::Relaxed);
-                EXEC_ACTIVE_CHILD.store(child.as_raw(), Ordering::Relaxed);
-
-                // SAFETY: Setting `SIGINT` to `SigIgn` and `SIGTERM`/`SIGHUP` to our
-                // async-signal-safe forwarding handler is always valid.
-                let prev_sigint = unsafe { signal(Signal::SIGINT, SigHandler::SigIgn) }.ok();
-                // SAFETY: `handle_exec_term` only performs atomic operations and `libc::kill`.
-                let prev_sigterm =
-                    unsafe { signal(Signal::SIGTERM, SigHandler::Handler(handle_exec_term)) }.ok();
-                // SAFETY: Same async-signal-safe `handle_exec_term` handler for `SIGHUP`.
-                let prev_sighup =
-                    unsafe { signal(Signal::SIGHUP, SigHandler::Handler(handle_exec_term)) }.ok();
+                let _sig_guard = ExecSignalGuard::install(child);
 
                 let mut err_buf = Vec::new();
                 let mut chunk = [0u8; 512];
@@ -460,37 +499,12 @@ impl SandboxSession for OverlaySession {
                         Err(nix::errno::Errno::EINTR) => continue,
                         Err(e) => {
                             let _ = kill(child, Signal::SIGKILL);
-                            EXEC_ACTIVE_CHILD.store(0, Ordering::Relaxed);
-                            if let Some(prev) = prev_sigint {
-                                // SAFETY: Restoring the exact previous `SIGINT` handler saved above.
-                                let _ = unsafe { signal(Signal::SIGINT, prev) };
-                            }
-                            if let Some(prev) = prev_sigterm {
-                                // SAFETY: Restoring the exact previous `SIGTERM` handler saved above.
-                                let _ = unsafe { signal(Signal::SIGTERM, prev) };
-                            }
-                            if let Some(prev) = prev_sighup {
-                                // SAFETY: Restoring the exact previous `SIGHUP` handler saved above.
-                                let _ = unsafe { signal(Signal::SIGHUP, prev) };
-                            }
                             return Err(SafeRunError::SandboxSetup(format!("waitpid failed: {e}")));
                         }
                     }
                 };
 
-                EXEC_ACTIVE_CHILD.store(0, Ordering::Relaxed);
-                if let Some(prev) = prev_sigint {
-                    // SAFETY: Restoring the exact previous `SIGINT` handler saved above.
-                    let _ = unsafe { signal(Signal::SIGINT, prev) };
-                }
-                if let Some(prev) = prev_sigterm {
-                    // SAFETY: Restoring the exact previous `SIGTERM` handler saved above.
-                    let _ = unsafe { signal(Signal::SIGTERM, prev) };
-                }
-                if let Some(prev) = prev_sighup {
-                    // SAFETY: Restoring the exact previous `SIGHUP` handler saved above.
-                    let _ = unsafe { signal(Signal::SIGHUP, prev) };
-                }
+                drop(_sig_guard);
 
                 let term_sig = EXEC_TERM_SIGNAL.load(Ordering::Relaxed);
                 if term_sig != 0 {
@@ -802,7 +816,7 @@ mod tests {
             .unwrap();
         assert_eq!(r1.exit_code, 0);
 
-        // Turn 2: follow-up test/command sees Turn 1's edits in the SAME sandbox!
+        // Turn 2: follow-up command sees Turn 1's edits in the same sandbox.
         let r2 = session
             .exec(&[
                 "sh".into(),

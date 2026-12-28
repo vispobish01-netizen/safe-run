@@ -1,12 +1,10 @@
-use crate::diff::{ChangeKind, ChangeSet, FileChange, RiskLevel};
+use crate::diff::{BoundedFile, ChangeKind, ChangeSet, FileChange, RiskLevel, read_bounded_file};
 use crate::ui::highlight::Lang;
 use crate::ui::theme::{Theme, resolve_theme};
 use crate::ui::tree::{TreeEntry, build_project_tree};
 use similar::{ChangeTag, TextDiff};
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, OpenOptions};
-use std::io::Read;
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 const MAX_PREVIEW_BYTES: u64 = 1024 * 1024;
@@ -501,45 +499,14 @@ impl AppState {
 }
 
 fn read_bounded_preview_text(path: &Path) -> std::result::Result<String, String> {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return Err("<unavailable>".into());
-    };
-    if meta.file_type().is_symlink() {
-        let dst =
-            fs::read_link(path).map_or_else(|_| "<unreadable>".into(), |p| p.display().to_string());
-        return Err(format!("symlink -> {}", sanitize_inline(&dst)));
+    match read_bounded_file(path, MAX_PREVIEW_BYTES) {
+        BoundedFile::Text(text) => Ok(text),
+        BoundedFile::Symlink(dst) => Err(format!(
+            "symlink -> {}",
+            sanitize_inline(&dst.to_string_lossy())
+        )),
+        other => Err(other.describe()),
     }
-    if !meta.is_file() {
-        return Err("<special file>".into());
-    }
-    if meta.len() > MAX_PREVIEW_BYTES {
-        return Err(format!("<large file: {} bytes>", meta.len()));
-    }
-    let Ok(file) = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-    else {
-        return Err("<unreadable file>".into());
-    };
-    if !file.metadata().is_ok_and(|m| m.is_file()) {
-        return Err("<special file>".into());
-    }
-    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-    if file
-        .take(MAX_PREVIEW_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .is_err()
-    {
-        return Err("<unreadable file>".into());
-    }
-    if bytes.len() as u64 > MAX_PREVIEW_BYTES {
-        return Err(format!("<large file: >{} bytes>", MAX_PREVIEW_BYTES));
-    }
-    if bytes.contains(&0) {
-        return Err(format!("<binary file: {} bytes>", bytes.len()));
-    }
-    String::from_utf8(bytes).map_err(|e| format!("<binary file: {} bytes>", e.as_bytes().len()))
 }
 
 fn build_unchanged_file_preview(target_dir: &Path, rel_path: &Path) -> CachedDiff {

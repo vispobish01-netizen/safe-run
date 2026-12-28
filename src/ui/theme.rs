@@ -1,6 +1,5 @@
-//! Adaptive TUI color themes (custom `~/.config/safe-run/theme.toml`, live Omarchy
-//! `colors.toml` sync, pywal/wallust `colors.json`, plus built-in Midnight, Tokyo Night,
-//! Catppuccin, and portable ANSI) and OSC 52 clipboard helper — zero extra dependencies.
+//! Theme resolution (`theme.toml`, system palettes, pywal/wallust, built-ins)
+//! and OSC 52 clipboard output.
 
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
