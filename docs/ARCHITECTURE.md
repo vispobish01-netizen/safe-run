@@ -62,5 +62,5 @@ Parent (`safe-run`)
 | `src/ui/dashboard.rs` | Viewport-sliced Unified/Split renderer with Unicode-accurate rail alignment |
 | `src/ui/popups.rs` | `Help`, `Audit`, `ConfirmApply`, and `ConfirmRollback` modals (`TestBackend`-tested) |
 | `src/ui/tree.rs` | Combined host + overlay Full Project Tree builder |
-| `src/ui/highlight.rs` | Zero-dependency theme-harmonized lexical syntax highlighter |
+| `src/ui/highlight.rs` | Stateful multi-line TextMate syntax highlighter (`syntect` + `two-face` `bat` grammars) mapped onto `Theme` |
 | `src/ui/theme.rs` | Adaptive TOML/system/pywal/built-in themes and OSC 52 clipboard helper |

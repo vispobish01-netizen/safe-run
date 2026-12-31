@@ -1,6 +1,6 @@
 use crate::diff::{BoundedFile, ChangeKind, ChangeSet, FileChange, RiskLevel, read_bounded_file};
 use crate::sandbox::landlock::LandlockEnforcement;
-use crate::ui::highlight::Lang;
+use crate::ui::highlight::{HighlightedLine, highlight_document};
 use crate::ui::theme::{Theme, resolve_theme};
 use crate::ui::tree::{TreeEntry, build_project_tree};
 use similar::{ChangeTag, TextDiff};
@@ -90,7 +90,7 @@ pub(crate) enum PreviewKey {
 #[derive(Debug, Clone)]
 pub(crate) enum DiffLine {
     Hunk(String),
-    Context(Option<usize>, Option<usize>, String),
+    Context(Option<usize>, Option<usize>, HighlightedLine),
     Added(usize, String),
     Removed(usize, String),
     Notice(String),
@@ -103,25 +103,12 @@ pub(crate) struct SplitRow {
     pub is_hunk: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct CachedDiff {
     pub unified: Vec<DiffLine>,
     pub split: Vec<SplitRow>,
     pub raw_patch: String,
     pub is_unchanged_preview: bool,
-    pub lang: Lang,
-}
-
-impl Default for CachedDiff {
-    fn default() -> Self {
-        Self {
-            unified: Vec::new(),
-            split: Vec::new(),
-            raw_patch: String::new(),
-            is_unchanged_preview: false,
-            lang: Lang::Plain,
-        }
-    }
 }
 
 pub(crate) struct AppState {
@@ -496,7 +483,7 @@ impl AppState {
             if !sel || ch.is_dir {
                 continue;
             }
-            let preview = build_diff_preview(target_dir, upper_dir, ch);
+            let preview = build_diff_preview_with_highlight(target_dir, upper_dir, ch, false);
             if !preview.raw_patch.is_empty() {
                 out.push_str(&preview.raw_patch);
                 out.push('\n');
@@ -534,12 +521,17 @@ fn build_unchanged_file_preview(target_dir: &Path, rel_path: &Path) -> CachedDif
         Err(msg) => return notice_diff(msg),
     };
 
+    let highlighted = highlight_document(rel_path, &text);
     let mut unified = Vec::new();
     let mut split = Vec::new();
     for (i, line) in text.lines().enumerate() {
         let clean = sanitize_inline(line);
+        let hl = highlighted
+            .get(i)
+            .cloned()
+            .unwrap_or_else(|| HighlightedLine::plain(clean.clone()));
         let ln = i + 1;
-        unified.push(DiffLine::Context(Some(ln), Some(ln), clean.clone()));
+        unified.push(DiffLine::Context(Some(ln), Some(ln), hl));
         split.push(SplitRow {
             left: Some((ln, clean.clone(), false)),
             right: Some((ln, clean, false)),
@@ -556,7 +548,6 @@ fn build_unchanged_file_preview(target_dir: &Path, rel_path: &Path) -> CachedDif
         split,
         raw_patch: String::new(),
         is_unchanged_preview: true,
-        lang: Lang::from_path(rel_path),
     }
 }
 
@@ -564,6 +555,15 @@ pub(crate) fn build_diff_preview(
     target_dir: &Path,
     upper_dir: &Path,
     change: &FileChange,
+) -> CachedDiff {
+    build_diff_preview_with_highlight(target_dir, upper_dir, change, true)
+}
+
+fn build_diff_preview_with_highlight(
+    target_dir: &Path,
+    upper_dir: &Path,
+    change: &FileChange,
+    with_highlight: bool,
 ) -> CachedDiff {
     if change.is_dir {
         let label = match change.kind {
@@ -598,6 +598,12 @@ pub(crate) fn build_diff_preview(
         (Err(o), Err(n)) => return notice_diff(format!("- {o}  |  + {n}")),
         (Err(o), Ok(_)) => return notice_diff(format!("Old: {o}")),
         (Ok(_), Err(n)) => return notice_diff(format!("New: {n}")),
+    };
+
+    let new_highlighted = if with_highlight && !new_text.is_empty() {
+        highlight_document(&change.rel_path, &new_text)
+    } else {
+        Vec::new()
     };
 
     let diff = TextDiff::from_lines(&old_text, &new_text);
@@ -658,8 +664,12 @@ pub(crate) fn build_diff_preview(
                         raw_patch.push_str("\\ No newline at end of file\n");
                     }
                     let old_ln = ch.old_index().map(|i| i + 1);
-                    let new_ln = ch.new_index().map(|i| i + 1);
-                    unified.push(DiffLine::Context(old_ln, new_ln, text.clone()));
+                    let new_idx = ch.new_index();
+                    let new_ln = new_idx.map(|i| i + 1);
+                    let hl = new_idx
+                        .and_then(|i| new_highlighted.get(i).cloned())
+                        .unwrap_or_else(|| HighlightedLine::plain(text.clone()));
+                    unified.push(DiffLine::Context(old_ln, new_ln, hl));
                     split.push(SplitRow {
                         left: old_ln.map(|n| (n, text.clone(), false)),
                         right: new_ln.map(|n| (n, text, false)),
@@ -702,7 +712,6 @@ pub(crate) fn build_diff_preview(
         split,
         raw_patch,
         is_unchanged_preview: false,
-        lang: Lang::from_path(&change.rel_path),
     }
 }
 
@@ -716,7 +725,6 @@ fn notice_diff(msg: String) -> CachedDiff {
         }],
         raw_patch: String::new(),
         is_unchanged_preview: false,
-        lang: Lang::Plain,
     }
 }
 

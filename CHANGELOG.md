@@ -12,7 +12,7 @@
 - **Persistent Multi-Turn Sandbox Cockpit (`ratatui`)**:
   - Launch directly with `safe-run` or `safe-run <agent>` (zero flags; recognizes `KEY=VALUE` / `env` prefixes in auto-profiles).
   - Run sequential commands/agents (`!`), interactive shell (`$`), or isolated `$EDITOR` (`e`, guarding against IPC GUI editors) against the exact same live `upperdir`.
-  - Toggle **Changes (Risk Radar)** ⇄ **Full Project Tree (`f`)** with zero-dependency theme-harmonized syntax highlighting.
+  - Toggle **Changes (Risk Radar)** ⇄ **Full Project Tree (`f`)** with stateful multi-line TextMate syntax highlighting (`syntect` + `two-face` `bat` grammars, 200+ languages including PHP with embedded HTML/CSS/JS heredocs) mapped onto the active `Theme`.
   - Auto-hides and auto-deselects `.gitignore` / build artifacts (`target/`, `node_modules/`, `__pycache__/`, etc.) with `Shift+I` (`I`) toggle.
   - Unified & Side-by-Side Split diff (`v`, viewport-sliced and Unicode-width aligned), hunk jumping (`]` / `[`), live filter (`/`), Vim Command Palette (`:`), Sandbox Security & Audit Inspector (`i`), `ConfirmApply` & `ConfirmRollback` modals (`TestBackend`-verified), OSC 52 clipboard (`c`), `git apply`-compatible patch export (`\ No newline at end of file` + tab preservation), and adaptive themes (`t`).
   - Zero-idle-CPU rendering and instant `POLLHUP`/`POLLERR`/`POLLNVAL` PTY hangup exit (avoiding `crossterm 0.28` EOF spin).

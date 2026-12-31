@@ -539,7 +539,11 @@ mod tests {
             state::DiffLine::Hunk("@@ -1,2 +1,2 @@".into()),
             state::DiffLine::Removed(1, "old".into()),
             state::DiffLine::Added(1, "new".into()),
-            state::DiffLine::Context(Some(2), Some(2), "same".into()),
+            state::DiffLine::Context(
+                Some(2),
+                Some(2),
+                highlight::HighlightedLine::plain("same".into()),
+            ),
         ];
         app.cached_diff.split = vec![
             state::SplitRow {

@@ -1,6 +1,5 @@
 use crate::diff::{ChangeKind, RiskLevel};
 use crate::sandbox::landlock::LandlockEnforcement;
-use crate::ui::highlight::highlight_line;
 use crate::ui::popups;
 use crate::ui::state::{
     AppState, DiffLine, DiffViewMode, FocusPane, InputMode, Modal, SidebarMode, SortMode,
@@ -598,7 +597,6 @@ fn render_diff_pane(frame: &mut Frame, area: Rect, app: &AppState) {
 
 fn render_unified_lines(app: &AppState, start: usize, end: usize) -> Vec<Line<'static>> {
     let t = &app.theme;
-    let lang = app.cached_diff.lang;
     app.cached_diff.unified[start..end]
         .iter()
         .map(|dl| match dl {
@@ -606,7 +604,7 @@ fn render_unified_lines(app: &AppState, start: usize, end: usize) -> Vec<Line<'s
                 h.clone(),
                 Style::default().fg(t.cyan).add_modifier(Modifier::BOLD),
             )),
-            DiffLine::Context(old_ln, new_ln, text) => {
+            DiffLine::Context(old_ln, new_ln, hl) => {
                 let gutter = if app.cached_diff.is_unchanged_preview {
                     format!("{:>4} │ ", old_ln.unwrap_or(0))
                 } else {
@@ -617,7 +615,7 @@ fn render_unified_lines(app: &AppState, start: usize, end: usize) -> Vec<Line<'s
                     )
                 };
                 let mut spans = vec![Span::styled(gutter, Style::default().fg(t.dim))];
-                spans.extend(highlight_line(text, lang, t));
+                spans.extend(hl.to_spans(t));
                 Line::from(spans)
             }
             DiffLine::Added(ln, text) => Line::from(vec![
